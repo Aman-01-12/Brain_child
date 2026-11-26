@@ -4,11 +4,25 @@ NS_ASSUME_NONNULL_BEGIN
 
 @class InterRoomController;
 @class InterChatController;
+@class InterSecureToolsBridge;
+@class InterChatMessageInfo;
 
 @interface SecureWindowController : NSObject
 
 @property (nonatomic, strong, nullable) NSWindow *secureWindow;
 @property (nonatomic, copy, nullable) dispatch_block_t exitSessionHandler;
+
+/// CANDIDATE MODE (interviewer-controlled toggle). The tools bridge for this
+/// session, injected by AppDelegate before -createSecureWindow so a code-editor
+/// / whiteboard round trip survives a secure→normal→secure swap (the bridge is
+/// adopted by the stage/tool-host view, never recreated mid-session). Set BEFORE
+/// -createSecureWindow is called; nil is a valid "create and own one internally".
+@property (nonatomic, strong, nullable) InterSecureToolsBridge *toolsBridge;
+
+/// Forward to the local media controller so AppDelegate can carry the candidate's
+/// actual mic/cam state across a surface swap.
+@property (nonatomic, readonly) BOOL isMicrophoneEnabled;
+@property (nonatomic, readonly) BOOL isCameraEnabled;
 
 /// [2.6.1] Weak reference to room controller for network wiring.
 /// Set by AppDelegate before createSecureWindow is called.
@@ -45,6 +59,15 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Immediately hide the secure window without tearing down room/media objects.
 - (void)hideSecureWindow;
+
+/// CANDIDATE MODE (interviewer-controlled toggle). Replay a chat history into the
+/// secure chat overlay — used only on a normal→secure swap, where the candidate's
+/// chat history already exists on the just-torn-down surface.
+- (void)replayChatMessages:(NSArray<InterChatMessageInfo *> *)messages;
+
+/// CANDIDATE MODE. Forwards to the chrome's share-status text slot — used by the
+/// swap path to explain why a screen share stopped or why sharing is unavailable.
+- (void)setShareStatusText:(NSString *)text;
 
 @end
 

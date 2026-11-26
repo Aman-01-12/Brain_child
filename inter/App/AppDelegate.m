@@ -38,6 +38,18 @@
 @interface AppDelegate () <NSWindowDelegate, InterConnectionSetupPanelDelegate, InterLoginPanelDelegate, InterAuthSessionDelegate, InterParticipantOverlayDelegate, InterChatPanelDelegate, InterPollPanelDelegate, InterQAPanelDelegate, InterMediaWiringDelegate, InterModerationDelegate, InterLobbyPanelDelegate, InterRecordingCoordinatorDelegate, InterRecordingSignalDelegate, InterRecordingListPanelDelegate, InterRecordingConsentPanelDelegate, InterSchedulePanelDelegate, InterLobbyWaitingViewDelegate, ASWebAuthenticationPresentationContextProviding, InterPreMeetingPanelDelegate>
 @property (nonatomic, strong) NSMutableArray<CapWindow *> *capWindows;
 @property (nonatomic, strong) SecureWindowController *secureController;
+/// CANDIDATE MODE (interviewer-controlled toggle). The session-owned tools bridge,
+/// allocated once per interviewee session and injected into every secure window the
+/// session presents (fresh entry or a swap back from normal mode), so a code-editor
+/// / whiteboard round trip survives the swap. Invalidated and nilled in -teardownActiveWindows.
+@property (nonatomic, strong, nullable) InterSecureToolsBridge *candidateToolsBridge;
+/// CANDIDATE MODE. Guards -reconcileCandidateSurface against a second concurrent
+/// swap while one is already in flight. Reset to NO at the start of every -enterMode:.
+@property (nonatomic, assign) BOOL candidateSurfaceSwapInFlight;
+/// CANDIDATE MODE. Set when -presentCandidateNormalSurfaceMicOff:camOff: runs on the
+/// swap path, so -startNormalLocalMediaFlow uses the carried-over mic/cam state
+/// instead of re-applying the host's join-time settings. Consumed once and cleared.
+@property (nonatomic, assign) BOOL candidateSwapSkipsJoinSettings;
 @property (nonatomic, strong) NSWindow *setupWindow;
 @property (nonatomic, strong) NSView *setupRenderView;
 @property (nonatomic, strong) NSWindow *settingsWindow;
@@ -233,6 +245,11 @@ static NSString *const InterScreenCaptureStartupPromptedKey = @"InterScreenCaptu
 /// waiting-room flag), used to keep the in-call lobby toggle in sync.
 static void *InterActiveLobbyEnabledKVOContext = &InterActiveLobbyEnabledKVOContext;
 
+/// KVO context for observing InterRoomController.activeCandidateMode (the
+/// interviewer-controlled candidate mode toggle), used to swap the candidate's
+/// surface between the secure kiosk window and the normal call window.
+static void *InterActiveCandidateModeKVOContext = &InterActiveCandidateModeKVOContext;
+
 static BOOL InterShouldEnforceInterviewExternalDisplayPolicy(void) {
     // Temporary testing bypass:
     // Secure interview mode normally blocks multiple displays for the interviewee path.
@@ -349,6 +366,15 @@ static void InterTeardownSetupWindow(NSWindow *__strong *windowRef,
                               forKeyPath:@"activeLobbyEnabled"
                                  options:NSKeyValueObservingOptionNew
                                  context:InterActiveLobbyEnabledKVOContext];
+
+        // CANDIDATE MODE (interviewer-controlled toggle). Observe the server-authoritative
+        // candidate mode so the candidate's surface swaps live when the interviewer flips it.
+        // roomController is app-lifetime, so this observer is registered once and removed
+        // in applicationWillTerminate, mirroring the activeLobbyEnabled observer above.
+        [self.roomController addObserver:self
+                              forKeyPath:@"activeCandidateMode"
+                                 options:NSKeyValueObservingOptionNew
+                                 context:InterActiveCandidateModeKVOContext];
 
         // Pre-connect consent gate: an interviewee joining an interview room must confirm
         // the secure-interview restrictions BEFORE the LiveKit connection is established.
@@ -468,6 +494,13 @@ static void InterTeardownSetupWindow(NSWindow *__strong *windowRef,
             [self.roomController removeObserver:self
                                     forKeyPath:@"activeLobbyEnabled"
                                        context:InterActiveLobbyEnabledKVOContext];
+        } @catch (NSException *exception) {
+            // Observer was never registered (local-only launch) — safe to ignore.
+        }
+        @try {
+            [self.roomController removeObserver:self
+                                    forKeyPath:@"activeCandidateMode"
+                                       context:InterActiveCandidateModeKVOContext];
         } @catch (NSException *exception) {
             // Observer was never registered (local-only launch) — safe to ignore.
         }
@@ -721,6 +754,10 @@ static void InterTeardownSetupWindow(NSWindow *__strong *windowRef,
     self.isHandlingForcedExit = NO;
     // A new call resets the recording-consent guard so the overlay can show again.
     self.normalRecordingConsentHandled = NO;
+    // CANDIDATE MODE (interviewer-controlled toggle). Per-session UI flags, not the
+    // server-held mode field — a new call never carries a swap-in-progress state.
+    self.candidateSurfaceSwapInFlight = NO;
+    self.candidateSwapSkipsJoinSettings = NO;
 
     // Lock the tier for the duration of this meeting so that mid-meeting
     // token refreshes (which may carry a tier change) do not affect the
@@ -792,35 +829,36 @@ static void InterTeardownSetupWindow(NSWindow *__strong *windowRef,
     [self.hostMutedParticipants removeAllObjects];
 
     if (isIntervieweeMode) {
-        [self applyKioskRestrictions];
-        [self startScreenMonitoring];
-        self.secureController = [[SecureWindowController alloc] init];
-        // [2.6.1] Pass room controller reference to secure window
-        self.secureController.roomController = self.roomController;
-        // [8.1.5] Pass chat controller so the chat overlay can receive/send messages
-        self.secureController.chatController = self.chatController;
-        // [Green room] Hand the candidate's pre-join mic/cam-off choices to the
-        // secure media flow, then consume the flags (the normal flow's consumer,
-        // startNormalLocalMediaFlow, never runs in interviewee mode).
-        self.secureController.startWithMicrophoneOff = self.greenRoomWantsMicOff;
-        self.secureController.startWithCameraOff = self.greenRoomWantsCamOff;
+        // CANDIDATE MODE (interviewer-controlled toggle). The tools bridge is
+        // allocated once per interviewee session and injected into whichever secure
+        // window this session presents (fresh entry or a post-swap re-creation), so
+        // a code-editor / whiteboard round trip survives a secure→normal→secure swap.
+        self.candidateToolsBridge = [[InterSecureToolsBridge alloc] init];
+
+        // [Green room] Hand the candidate's pre-join mic/cam-off choices to whichever
+        // surface this session presents, then consume the flags (the normal flow's
+        // consumer, startNormalLocalMediaFlow, never runs on THIS entry — it only
+        // runs if a later server-driven swap lands the candidate in normal mode).
+        BOOL micOff = self.greenRoomWantsMicOff;
+        BOOL camOff = self.greenRoomWantsCamOff;
         self.greenRoomWantsMicOff = NO;
         self.greenRoomWantsCamOff = NO;
-        __weak typeof(self) weakSelf = self;
-        self.secureController.exitSessionHandler = ^{
-            [weakSelf requestExitCurrentMode];
-        };
-        [self.secureController createSecureWindow];
-        // PRESENCE MONITORING (provisional, server flag default OFF). ONE guarded
-        // call site for the candidate side: record the decision with the server and
-        // put the persistent chip in the chrome. Both join paths (room code and
-        // scheduled) and the lobby-admitted path converge here, which is why the
-        // guard lives in enterMode rather than being duplicated per routing branch.
-        // With the flag off `activePresenceMonitoringArmed` is false, nothing runs,
-        // and the chip never renders. Delete this block to remove the candidate side.
-        // See .agents/tasks/presence-monitoring/REMOVAL.md.
-        if (self.roomController.activePresenceMonitoringArmed) {
-            [self startCandidatePresenceSurface];
+
+        if ([self.roomController.activeCandidateMode isEqualToString:@"normal"]) {
+            [self presentCandidateNormalSurfaceMicOff:micOff camOff:camOff];
+        } else {
+            [self presentCandidateSecureSurfaceMicOff:micOff camOff:camOff];
+            // PRESENCE MONITORING (provisional, server flag default OFF). ONE guarded
+            // call site for the candidate side: record the decision with the server and
+            // put the persistent chip in the chrome. Both join paths (room code and
+            // scheduled) and the lobby-admitted path converge here, which is why the
+            // guard lives in enterMode rather than being duplicated per routing branch.
+            // With the flag off `activePresenceMonitoringArmed` is false, nothing runs,
+            // and the chip never renders. Delete this block to remove the candidate side.
+            // See .agents/tasks/presence-monitoring/REMOVAL.md.
+            if (self.roomController.activePresenceMonitoringArmed) {
+                [self startCandidatePresenceSurface];
+            }
         }
         [self.sessionCoordinator markActive];
         return;
@@ -842,6 +880,168 @@ static void InterTeardownSetupWindow(NSWindow *__strong *windowRef,
         [self startInterviewerPresenceSurface];
     }
     [self.sessionCoordinator markActive];
+}
+
+#pragma mark - Candidate mode (interviewer-controlled toggle)
+
+/// Whether the local participant is a candidate actively inside a connected
+/// interview session. Used to gate -reconcileCandidateSurface, the share gate
+/// and -handleScreenChange: — every one of these must be a no-op once the
+/// session has started exiting, even though isCandidateInInterviewRoom (below)
+/// would still answer YES.
+- (BOOL)isActiveCandidateSession {
+    return self.sessionCoordinator.phase == InterCallSessionPhaseActive &&
+           self.currentCallMode == InterCallModeInterview &&
+           self.currentInterviewRole == InterInterviewRoleInterviewee;
+}
+
+/// Whether the local participant is an interviewee in an interview room, with no
+/// requirement on session phase. Used by the share gate, which must apply as soon
+/// as the room connects (phase is still Entering at that point).
+- (BOOL)isCandidateInInterviewRoom {
+    return self.currentCallMode == InterCallModeInterview &&
+           self.currentInterviewRole == InterInterviewRoleInterviewee;
+}
+
+/// Presents the secure kiosk surface for an interviewee: applies the kiosk
+/// restrictions, starts external-display monitoring, and creates the secure
+/// window with the session's tools bridge injected. Used both on fresh entry
+/// (-enterMode:) and when -reconcileCandidateSurface swaps the candidate back
+/// from normal mode — the two share this one code path so kiosk/monitoring/
+/// window setup can never drift between them.
+- (void)presentCandidateSecureSurfaceMicOff:(BOOL)micOff camOff:(BOOL)camOff {
+    [self applyKioskRestrictions];
+    [self startScreenMonitoring];
+    self.secureController = [[SecureWindowController alloc] init];
+    // [2.6.1] Pass room controller reference to secure window
+    self.secureController.roomController = self.roomController;
+    // [8.1.5] Pass chat controller so the chat overlay can receive/send messages
+    self.secureController.chatController = self.chatController;
+    self.secureController.startWithMicrophoneOff = micOff;
+    self.secureController.startWithCameraOff = camOff;
+    self.secureController.toolsBridge = self.candidateToolsBridge;
+    __weak typeof(self) weakSelf = self;
+    self.secureController.exitSessionHandler = ^{
+        [weakSelf requestExitCurrentMode];
+    };
+    [self.secureController createSecureWindow];
+
+    if (self.candidateSurfaceSwapInFlight) {
+        // Swap path only: the chat/presence state already exists from the surface
+        // just torn down — replay it instead of re-establishing consent or history.
+        [self.secureController replayChatMessages:self.chatController.messages];
+        if (self.roomController.activePresenceMonitoringArmed) {
+            [self.secureController setPresenceMonitoringState:
+                (self.roomController.activePresenceMonitoringGranted ? 1 : 2)];
+        }
+        [self.secureController setShareStatusText:
+            @"The interviewer returned you to Secure Interview Mode. Any screen share was stopped."];
+        if (InterShouldEnforceInterviewExternalDisplayPolicy() && [NSScreen screens].count > 1) {
+            [self showExternalDisplayAlertMid];
+        }
+    }
+}
+
+/// Presents the normal call surface for an interviewee whose candidate mode is
+/// "normal": a server-driven exception to the usual secure-kiosk interviewee
+/// path. Used both on fresh entry (-enterMode:, if the server already answered
+/// "normal") and when -reconcileCandidateSurface swaps the candidate out of the
+/// secure surface.
+- (void)presentCandidateNormalSurfaceMicOff:(BOOL)micOff camOff:(BOOL)camOff {
+    [NSApp setPresentationOptions:NSApplicationPresentationDefault];
+    [self stopScreenMonitoring];
+
+    self.greenRoomWantsMicOff = micOff;
+    self.greenRoomWantsCamOff = camOff;
+    BOOL isSwap = self.candidateSurfaceSwapInFlight;
+    if (isSwap) {
+        self.candidateSwapSkipsJoinSettings = YES;
+    }
+
+    [self launchNormalCallWindow];
+
+    // applyMeetingSettingsAfterLaunch (run inside launchNormalCallWindow) already set
+    // the window title to the meeting name; override it here so a normal-mode
+    // candidate can always tell the two surfaces apart.
+    NSString *meetingName = self.roomController.activeMeetingDisplayName;
+    NSString *title = (meetingName.length > 0)
+        ? [NSString stringWithFormat:@"%@ — Normal Mode", meetingName]
+        : @"Interview — Normal Mode";
+    [self.normalCallWindow setTitle:title];
+    [self.normalControlPanel setInterviewToolsVisible:NO];
+
+    if (isSwap) {
+        // Swap path only: the chat state already exists from the surface just torn
+        // down — replay it instead of leaving the new chat panel looking empty.
+        for (InterChatMessageInfo *message in self.chatController.messages) {
+            [self.normalChatPanel appendMessage:message];
+        }
+        [self.normalControlPanel setShareStatusText:@"The interviewer switched you to normal call mode."];
+    }
+}
+
+/// Converges the candidate's presented surface with the server-authoritative
+/// activeCandidateMode. The ONLY caller of -handleModeTransitionIfNeeded: today
+/// (design.md §12): the room, chat and recording session must stay attached
+/// across the swap, so this never goes through -enterMode: or -teardownActiveWindows.
+- (void)reconcileCandidateSurface {
+    if (!self.isActiveCandidateSession || self.candidateSurfaceSwapInFlight) return;
+
+    InterRoomController *rc = self.roomController;
+    BOOL wantNormal = [rc.activeCandidateMode isEqualToString:@"normal"];
+    BOOL showingSecure = (self.secureController != nil);
+    if (wantNormal != showingSecure) return;   // already presenting the wanted surface
+
+    self.candidateSurfaceSwapInFlight = YES;
+    BOOL micOff = showingSecure ? !self.secureController.isMicrophoneEnabled
+                                : !self.normalMediaController.isMicrophoneEnabled;
+    BOOL camOff = showingSecure ? !self.secureController.isCameraEnabled
+                                : !self.normalMediaController.isCameraEnabled;
+
+    __weak typeof(self) weakSelf = self;
+    // In-place swap: room, chat and recording stay attached, so this must not go
+    // through -enterMode: or -teardownActiveWindows.
+    [self handleModeTransitionIfNeeded:^{
+        // transitionMode's completion arrives after unpublishAll, off the main
+        // thread — hop before touching AppKit.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (!strongSelf.isActiveCandidateSession) {
+                strongSelf.candidateSurfaceSwapInFlight = NO;
+                return;
+            }
+            if (showingSecure) {
+                [strongSelf.secureController destroySecureWindow];
+                strongSelf.secureController = nil;
+                [strongSelf presentCandidateNormalSurfaceMicOff:micOff camOff:camOff];
+            } else {
+                [strongSelf teardownNormalCallSurface];
+                [strongSelf presentCandidateSecureSurfaceMicOff:micOff camOff:camOff];
+            }
+            [strongSelf fetchCameraLockedSnapshot];
+            [strongSelf fetchMicLockedSnapshot];
+            [strongSelf fetchRecordingStatus];
+            strongSelf.candidateSurfaceSwapInFlight = NO;
+            [strongSelf reconcileCandidateSurface];   // converge if the server changed again meanwhile
+        });
+    }];
+}
+
+/// A `.candidateModeChanged` signal targeted the local candidate — ask the server
+/// for its own mode, never apply the signal's payload.
+- (void)moderationControllerLocalCandidateModeSignalled:(InterModerationController *)controller {
+#pragma unused(controller)
+    [self.roomController refreshCandidateModeFromServer];
+}
+
+/// The interviewer's candidate-mode snapshot changed. Re-derive every tile's
+/// normal-mode badge from the controller's current snapshot (never incrementally).
+- (void)moderationControllerCandidateModesDidChange:(InterModerationController *)controller {
+    [self.normalRemoteLayout clearAllCandidateModes];
+    for (NSString *identity in controller.candidateNormalModeIdentities) {
+        [self.normalRemoteLayout setCandidateNormalMode:YES forParticipant:identity];
+    }
 }
 
 #pragma mark - UI
@@ -3492,8 +3692,19 @@ static void InterTeardownSetupWindow(NSWindow *__strong *windowRef,
         // OR the user's green-room choice ("join muted" / "join without
         // video"). The user choice can only add OFF — it never overrides a
         // host enforcement. Consumed once per launch, then reset.
-        BOOL micOffOnJoin = weakSelf.roomController.activeMuteOnJoin || weakSelf.greenRoomWantsMicOff;
-        BOOL camOffOnJoin = weakSelf.roomController.activeCameraOffOnJoin || weakSelf.greenRoomWantsCamOff;
+        //
+        // CANDIDATE MODE (interviewer-controlled toggle): a candidate swapped in
+        // from the secure surface is not joining — greenRoomWantsMicOff/CamOff
+        // carry the surface's actual mic/cam state, and the host's join-time
+        // enforcement (meant for a fresh join) must not be re-applied on top of it.
+        BOOL skipsJoinSettings = weakSelf.candidateSwapSkipsJoinSettings;
+        weakSelf.candidateSwapSkipsJoinSettings = NO;
+        BOOL micOffOnJoin = skipsJoinSettings
+            ? weakSelf.greenRoomWantsMicOff
+            : (weakSelf.roomController.activeMuteOnJoin || weakSelf.greenRoomWantsMicOff);
+        BOOL camOffOnJoin = skipsJoinSettings
+            ? weakSelf.greenRoomWantsCamOff
+            : (weakSelf.roomController.activeCameraOffOnJoin || weakSelf.greenRoomWantsCamOff);
         weakSelf.greenRoomWantsMicOff = NO;
         weakSelf.greenRoomWantsCamOff = NO;
 
@@ -3741,7 +3952,34 @@ static void InterTeardownSetupWindow(NSWindow *__strong *windowRef,
         if (!identifier) { return; }   // cancelled
         weakSelf.normalShareSystemAudioEnabled = shareSystemAudio;
         InterShareMode mode = isDisplay ? InterShareModeEntireScreen : InterShareModeWindow;
-        [weakSelf startNormalShareWithMode:mode sourceIdentifier:identifier];
+
+        if (![weakSelf isCandidateInInterviewRoom]) {
+            [weakSelf startNormalShareWithMode:mode sourceIdentifier:identifier];
+            return;
+        }
+
+        // CANDIDATE MODE share gate: the server — not this client — decides whether
+        // a candidate may attach a window/screen share (design.md §4.4/§5.6).
+        [weakSelf.normalControlPanel setShareStartPending:YES];
+        InterRoomController *rc = weakSelf.roomController;
+        NSString *surfaceKind = isDisplay ? @"screen" : @"window";
+        [rc.tokenService requestCandidateShareAttachWithServerURL:rc.tokenServerURL
+                                                           roomCode:rc.roomCode
+                                                           identity:rc.localParticipantIdentity
+                                                        surfaceKind:surfaceKind
+                                                         completion:^(BOOL allowed,
+                                                                      NSString * _Nullable errorCode,
+                                                                      NSError * _Nullable error) {
+            if (allowed) {
+                [weakSelf startNormalShareWithMode:mode sourceIdentifier:identifier];
+                return;
+            }
+            [weakSelf.normalControlPanel setShareStartPending:NO];
+            NSString *statusText = [errorCode isEqualToString:@"CANDIDATE_SHARE_LOCKED"]
+                ? @"Screen sharing is locked in Secure Interview Mode."
+                : @"Couldn't confirm sharing permission. Try again.";
+            [weakSelf.normalControlPanel setShareStatusText:statusText];
+        }];
     }];
 }
 
@@ -4211,6 +4449,17 @@ static void InterTeardownSetupWindow(NSWindow *__strong *windowRef,
     // (the .recordingStarted DataChannel signal is one-time and never reaches them).
     [self fetchRecordingStatus];
 
+    // CANDIDATE MODE (interviewer-controlled toggle). On (re)connect, a candidate
+    // asks the server for its own mode, and an interview-room moderator (host or
+    // co-host) refreshes the snapshot driving every tile's normal-mode badge.
+    if ([self isCandidateInInterviewRoom]) {
+        [self.roomController refreshCandidateModeFromServer];
+    } else if ([self.roomController.roomType isEqualToString:@"interview"] &&
+               (self.moderationController.localRole == InterParticipantRoleHost ||
+                self.moderationController.localRole == InterParticipantRoleCoHost)) {
+        [self.moderationController refreshCandidateModes];
+    }
+
     // T7: Sync the screen share permission mode toggle to live value
     if (self.roomController.isHost) {
         NSString *mode = self.roomController.activeSharingPermissions ?: @"hostOnly";
@@ -4616,6 +4865,12 @@ static void InterTeardownSetupWindow(NSWindow *__strong *windowRef,
         });
         return;
     }
+    if (context == InterActiveCandidateModeKVOContext) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self reconcileCandidateSurface];
+        });
+        return;
+    }
     [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
 }
 
@@ -4887,6 +5142,10 @@ static void InterTeardownSetupWindow(NSWindow *__strong *windowRef,
                                                   isHost:NO
                                                 roomType:roomType
                                         maxParticipants:50];
+
+    // candidateMode/leaveToken come from this JSON and must be on config before
+    // connectWithToken:, which copies it.
+    [rc prepareLobbyAdmission:settings configuration:config];
 
     // The token was already generated server-side during admission,
     // so we connect directly with it.
@@ -5320,6 +5579,31 @@ static void InterTeardownSetupWindow(NSWindow *__strong *windowRef,
             if (!success) { NSLog(@"[Moderation] removeCoHost failed for %@: %@", participantIdentity, error.localizedDescription); }
             // Badge update is handled by moderationController:participantRoleChanged: via DataChannel echo.
         }];
+    } else if ([actionType isEqualToString:@"candidateModeNormal"] || [actionType isEqualToString:@"candidateModeSecure"]) {
+        // CANDIDATE MODE (interviewer-controlled toggle). The server re-checks this
+        // authoritatively (design.md §4.4 step 4); this only fails fast with a message.
+        BOOL normal = [actionType isEqualToString:@"candidateModeNormal"];
+        __weak typeof(self) weakSelf = self;
+        [self.moderationController setCandidateModeWithIdentity:participantIdentity
+                                                           normal:normal
+                                                       completion:^(BOOL success, NSError *error) {
+            if (!success) {
+                NSLog(@"[Moderation] setCandidateMode failed for %@: %@", participantIdentity, error.localizedDescription);
+                NSAlert *alert = [[NSAlert alloc] init];
+                alert.alertStyle = NSAlertStyleInformational;
+                alert.messageText = @"Couldn't change interview mode";
+                alert.informativeText = error.localizedDescription ?: @"Please try again.";
+                [alert addButtonWithTitle:@"OK"];
+                NSWindow *noticeWindow = weakSelf.normalCallWindow ?: NSApp.keyWindow;
+                if (noticeWindow) {
+                    [alert beginSheetModalForWindow:noticeWindow completionHandler:nil];
+                } else {
+                    [alert runModal];
+                }
+            }
+            // Badge update is handled by moderationControllerCandidateModesDidChange: above.
+        }];
+
     } else if ([actionType isEqualToString:@"rename"]) {
         NSAlert *alert = [[NSAlert alloc] init];
         alert.messageText = @"Rename Participant";
@@ -6749,6 +7033,63 @@ static void InterTeardownSetupWindow(NSWindow *__strong *windowRef,
     if (self.normalRecordingCoordinator.canStop) {
         [self.normalRecordingCoordinator stopRecording];
     }
+
+    [self teardownNormalCallSurface];
+
+    // [recording-safe-speaker-mute] Fully reset the remote-audio controller so no remote
+    // track refs / recording sinks linger into the next call (covers room-disconnect paths
+    // where per-track didUnsubscribeTrack may not fire).
+    [self.remoteAudioController reset];
+
+    // [Phase 8] Tear down chat and speaker queue UI
+    [self.chatController detach];
+    [self.speakerQueue reset];
+    [self.screenShareQueue reset];
+    [self.hostMutedParticipants removeAllObjects];
+
+    // [Phase 9] Tear down lobby joining/waiting window (participant side)
+    [self _dismissJoiningOverlay];
+
+    // Pre-meeting panel (if dismissed mid-flow for some reason)
+    [self dismissPreMeetingPanel];
+    self.pendingMeetingSettings = nil;
+    self.pendingConnectionPanel = nil;
+    self.currentMeetingPassword = nil;
+
+    // [Phase 11] Tear down schedule window
+    if (self.normalScheduleWindow) {
+        [self.normalScheduleWindow orderOut:nil];
+        self.normalScheduleWindow = nil;
+    }
+    self.normalSchedulePanel = nil;
+
+    [self.secureController destroySecureWindow];
+    self.secureController = nil;
+    // CANDIDATE MODE (interviewer-controlled toggle). The session owns the tools
+    // bridge across every surface it presents; it dies only when the session does.
+    [self.candidateToolsBridge invalidateHandlers];
+    self.candidateToolsBridge = nil;
+
+    if (self.fullScreenExitPendingWindow) {
+        [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                        name:NSWindowDidExitFullScreenNotification
+                                                      object:self.fullScreenExitPendingWindow];
+        self.fullScreenExitPendingWindow = nil;
+    }
+
+    if (self.setupRenderView != nil) {
+        [self.setupRenderView removeFromSuperview];
+        self.setupRenderView = nil;
+    }
+}
+
+/// Tears down the normal call window and everything scoped to that surface
+/// alone — extracted from -teardownActiveWindows so -reconcileCandidateSurface
+/// can tear down just this surface on a candidate's normal→secure swap without
+/// touching the room-scoped state -teardownActiveWindows also owns (the room
+/// connection, chat/speaker-queue state, the schedule window, etc. — see that
+/// method for what deliberately stays there).
+- (void)teardownNormalCallSurface {
     if (self.normalControlPanel) {
         self.normalControlPanel.recordToggleHandler = nil;
         self.normalControlPanel.viewRecordingsHandler = nil;
@@ -6814,17 +7155,8 @@ static void InterTeardownSetupWindow(NSWindow *__strong *windowRef,
     self.normalRequestToast = nil;
     // Reset local speaker-mute so it never persists into the next call.
     [InterAudioEngineAccess setSpeakerMuted:NO];
-    // [recording-safe-speaker-mute] Fully reset the remote-audio controller so no remote
-    // track refs / recording sinks linger into the next call (covers room-disconnect paths
-    // where per-track didUnsubscribeTrack may not fire).
-    [self.remoteAudioController reset];
     self.normalControlPanel = nil;
 
-    // [Phase 8] Tear down chat and speaker queue UI
-    [self.chatController detach];
-    [self.speakerQueue reset];
-    [self.screenShareQueue reset];
-    [self.hostMutedParticipants removeAllObjects];
     self.chatController.chatDelegate = nil;
     self.chatController.controlDelegate = nil;
     self.chatController.isChatVisible = NO;
@@ -6855,22 +7187,6 @@ static void InterTeardownSetupWindow(NSWindow *__strong *windowRef,
     }
     self.normalLobbyPanel = nil;
 
-    // [Phase 9] Tear down lobby joining/waiting window (participant side)
-    [self _dismissJoiningOverlay];
-
-    // Pre-meeting panel (if dismissed mid-flow for some reason)
-    [self dismissPreMeetingPanel];
-    self.pendingMeetingSettings = nil;
-    self.pendingConnectionPanel = nil;
-    self.currentMeetingPassword = nil;
-
-    // [Phase 11] Tear down schedule window
-    if (self.normalScheduleWindow) {
-        [self.normalScheduleWindow orderOut:nil];
-        self.normalScheduleWindow = nil;
-    }
-    self.normalSchedulePanel = nil;
-
     // [3.2] Tear down remote video layout
     if (self.normalRemoteLayout) {
         [self.normalRemoteLayout teardown];
@@ -6882,21 +7198,6 @@ static void InterTeardownSetupWindow(NSWindow *__strong *windowRef,
             self.roomController.subscriber.trackRenderer = nil;
         }
         self.normalTrackRendererBridge = nil;
-    }
-
-    [self.secureController destroySecureWindow];
-    self.secureController = nil;
-
-    if (self.fullScreenExitPendingWindow) {
-        [[NSNotificationCenter defaultCenter] removeObserver:self
-                                                        name:NSWindowDidExitFullScreenNotification
-                                                      object:self.fullScreenExitPendingWindow];
-        self.fullScreenExitPendingWindow = nil;
-    }
-
-    if (self.setupRenderView != nil) {
-        [self.setupRenderView removeFromSuperview];
-        self.setupRenderView = nil;
     }
 
     if (self.normalRenderView != nil) {
@@ -6991,8 +7292,12 @@ static void InterTeardownSetupWindow(NSWindow *__strong *windowRef,
         return;
     }
 
+    // CANDIDATE MODE (interviewer-controlled toggle): a candidate currently in
+    // normal mode (secureController nil) must never be told to disconnect a
+    // display — the external-display restriction only applies to the kiosk.
     BOOL isIntervieweeMode = (self.currentCallMode == InterCallModeInterview &&
-                              self.currentInterviewRole == InterInterviewRoleInterviewee);
+                              self.currentInterviewRole == InterInterviewRoleInterviewee &&
+                              self.secureController != nil);
     if (!isIntervieweeMode) {
         return;
     }

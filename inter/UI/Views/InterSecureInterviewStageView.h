@@ -8,6 +8,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @class InterRemoteVideoLayoutManager;
 @class InterSecureToolHostView;
+@class InterSecureToolsBridge;
 
 /// [B6] Pure, side-effect-free ingest gate for the kiosk preview-observer path.
 ///
@@ -52,6 +53,9 @@ BOOL InterPreviewShouldIngest(CFTimeInterval now, CFTimeInterval last, CFTimeInt
 
 /// Bring the active tool back to the center stage if it is currently visible.
 - (void)focusActiveToolIfVisible;
+
+/// CANDIDATE MODE (interviewer-controlled toggle). Forwards to toolCaptureHostView.
+- (void)adoptToolsBridge:(InterSecureToolsBridge *)bridge;
 
 @end
 

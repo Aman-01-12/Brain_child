@@ -221,6 +221,16 @@ typedef NS_ENUM(NSUInteger, InterRemoteVideoLayoutMode) {
 /// do not persist across reconnects or when the locked set shrinks.
 - (void)clearAllHostCameraLocks;
 
+/// CANDIDATE MODE (interviewer-controlled toggle). Update a candidate's
+/// normal-mode badge and tile menu item. Persisted per identity (like
+/// hostParticipantStates) so the state survives tile teardown/recreation.
+- (void)setCandidateNormalMode:(BOOL)normal forParticipant:(NSString *)identity;
+
+/// Clear the candidate-normal-mode badge on every currently tracked remote tile.
+/// Called before applying a fresh snapshot from the server so a stale badge does
+/// not persist across reconnects or when the normal-mode set shrinks.
+- (void)clearAllCandidateModes;
+
 // MARK: — Per-participant moderation (host/co-host controls on tile hover)
 
 /// When YES, a three-dot (⋯) moderation menu button appears on remote participant tiles
@@ -254,7 +264,8 @@ typedef NS_ENUM(NSUInteger, InterRemoteVideoLayoutMode) {
 /// @param actionType           One of: @"muteMic", @"muteCamera", @"muteAll",
 ///                             @"unmuteMic", @"lockCamera", @"liftCameraLock",
 ///                             @"pinForAll", @"unpinForAll", @"makeCoHost",
-///                             @"removeCoHost", @"rename", @"remove".
+///                             @"removeCoHost", @"rename", @"remove",
+///                             @"candidateModeNormal", @"candidateModeSecure".
 @property (nonatomic, copy, nullable) void (^moderationActionHandler)(NSString *participantIdentity,
                                                                        NSString *actionType);
 

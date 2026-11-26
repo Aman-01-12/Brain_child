@@ -116,6 +116,14 @@ static const CGFloat InterSecureBottomWorkspaceMargin = 100.0;
     self.toolHostView = self.stageView.toolCaptureHostView;
     self.remoteLayout = self.stageView.remoteLayoutManager;
 
+    // CANDIDATE MODE (interviewer-controlled toggle). Adopt the session-owned tools
+    // bridge, if AppDelegate injected one, before any control can select a tool —
+    // this is what lets an editor/whiteboard round trip survive a secure→normal→
+    // secure swap instead of being recreated empty.
+    if (self.toolsBridge) {
+        [self.stageView adoptToolsBridge:self.toolsBridge];
+    }
+
     // [Collaborative Code Editor] Wire the editor's DataChannel transport to the
     // room here — the same way chat/poll/Q&A controllers are attached — now that
     // the room is connected and the local attested identity is available. The
@@ -371,6 +379,27 @@ static const CGFloat InterSecureBottomWorkspaceMargin = 100.0;
     if (self.secureWindow) {
         [self.secureWindow orderOut:nil];
     }
+}
+
+- (BOOL)isMicrophoneEnabled {
+    return self.localMediaController.isMicrophoneEnabled;
+}
+
+- (BOOL)isCameraEnabled {
+    return self.localMediaController.isCameraEnabled;
+}
+
+// CANDIDATE MODE (interviewer-controlled toggle). Swap path only — the chat
+// history already exists on the surface just torn down; replay it so the
+// secure chat overlay does not come up empty.
+- (void)replayChatMessages:(NSArray<InterChatMessageInfo *> *)messages {
+    for (InterChatMessageInfo *message in messages) {
+        [self.secureChatPanel appendMessage:message];
+    }
+}
+
+- (void)setShareStatusText:(NSString *)text {
+    [self.controlPanel setShareStatusText:text];
 }
 
 - (void)destroySecureWindow {
@@ -993,15 +1022,38 @@ static const CGFloat InterSecureBottomWorkspaceMargin = 100.0;
         return;
     }
 
-    // [2.6.4] Wire network sink before starting (interview: always ThisApp)
-    [self.mediaWiring wireNetworkSinkOnSurfaceShareController:self.surfaceShareController];
+    // CANDIDATE MODE share gate: ask the server before attaching the tool share
+    // (design.md §4.4/§5.7) — the SFU cannot tell a tool share from a screen share,
+    // so the server decides what secure mode allows, never this client alone.
+    [self.controlPanel setShareStartPending:YES];
+    InterRoomController *rc = self.roomController;
+    __weak typeof(self) weakSelf = self;
+    [rc.tokenService requestCandidateShareAttachWithServerURL:rc.tokenServerURL
+                                                       roomCode:rc.roomCode
+                                                       identity:rc.localParticipantIdentity
+                                                    surfaceKind:@"tool"
+                                                     completion:^(BOOL allowed,
+                                                                  NSString * _Nullable errorCode,
+                                                                  NSError * _Nullable error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf.surfaceShareController) { return; }   // window destroyed mid-request
 
-    [self.surfaceShareController startSharingFromSurfaceView:nil];
-    [self.controlPanel setShareStartPending:self.surfaceShareController.isStartPending];
-    [self.controlPanel setSharingEnabled:self.surfaceShareController.isSharing];
-    // Don't optimistically read isSharing here — it may be YES momentarily
-    // before an async permission error resets it. The statusHandler will
-    // sync the button state when the capture actually succeeds or fails.
+        if (!allowed) {
+            [strongSelf.controlPanel setShareStartPending:NO];
+            [strongSelf.controlPanel setShareStatusText:@"Couldn't confirm sharing permission. Try again."];
+            return;
+        }
+
+        // [2.6.4] Wire network sink before starting (interview: always ThisApp)
+        [strongSelf.mediaWiring wireNetworkSinkOnSurfaceShareController:strongSelf.surfaceShareController];
+
+        [strongSelf.surfaceShareController startSharingFromSurfaceView:nil];
+        [strongSelf.controlPanel setShareStartPending:strongSelf.surfaceShareController.isStartPending];
+        [strongSelf.controlPanel setSharingEnabled:strongSelf.surfaceShareController.isSharing];
+        // Don't optimistically read isSharing here — it may be YES momentarily
+        // before an async permission error resets it. The statusHandler will
+        // sync the button state when the capture actually succeeds or fails.
+    }];
 }
 
 #pragma mark - Network Wiring [2.6]

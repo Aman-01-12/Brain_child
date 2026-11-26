@@ -249,6 +249,10 @@ typedef NS_ENUM(NSUInteger, InterSecureInterviewCenterContent) {
     }
 }
 
+- (void)adoptToolsBridge:(InterSecureToolsBridge *)bridge {
+    [self.toolCaptureHostView adoptToolsBridge:bridge];
+}
+
 #pragma mark - InterTrackRendererPreviewObserver
 
 - (void)observeRemoteCameraFrame:(CVPixelBufferRef)pixelBuffer fromParticipant:(NSString *)participantId {

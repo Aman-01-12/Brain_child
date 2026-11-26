@@ -103,10 +103,14 @@ import AppKit
     @objc public static let symbolCoHost         = "crown.fill"
     @objc public static let symbolCameraLocked   = "lock.fill"
     @objc public static let symbolModerationMenu = "ellipsis.circle.fill"
+    /// CANDIDATE MODE (interviewer-controlled toggle): the tile badge shown while a
+    /// candidate is in normal mode (secure-interview restrictions lifted).
+    @objc public static let symbolCandidateNormalMode = "lock.open.fill"
 
     /// All symbol-name tokens — used by tests to verify each resolves to a real SF Symbol.
     @objc public static let allSymbolNames: [String] = [
-        symbolHandRaised, symbolMicMuted, symbolCoHost, symbolCameraLocked, symbolModerationMenu
+        symbolHandRaised, symbolMicMuted, symbolCoHost, symbolCameraLocked, symbolModerationMenu,
+        symbolCandidateNormalMode
     ]
 
     /// Register the bundled General Sans faces so `NSFont(name:"General Sans",…)` resolves.

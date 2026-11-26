@@ -17,6 +17,10 @@
 @property (nonatomic, strong, readwrite) InterSecureCodeEditorView *codeEditorView;
 @property (nonatomic, strong, readwrite) InterSecureWhiteboardView *whiteboardView;
 @property (nonatomic, strong) InterSecureToolsBridge *toolsBridge;
+/// YES only when THIS view created toolsBridge itself (lazily, via -resolvedToolsBridge).
+/// An adopted bridge is owned by the session, so editor text survives a secure→normal→
+/// secure round trip; -dealloc must not invalidate a bridge it does not own.
+@property (nonatomic, assign) BOOL ownsToolsBridge;
 @property (nonatomic, strong) NSTextField *placeholderLabel;
 @property (nonatomic, strong, nullable) NSView *activeToolView;
 @end
@@ -41,7 +45,29 @@
     // M2 teardown: release the bridge's per-session view models (and the editor's
     // weak text-view linkage) at session end. AppKit views dealloc on the main
     // thread, matching invalidateHandlers' @objc/@MainActor contract.
-    [_toolsBridge invalidateHandlers];
+    // An adopted bridge is owned by the session, so editor text survives a
+    // secure→normal→secure round trip — only invalidate a bridge this view made.
+    if (_ownsToolsBridge) {
+        [_toolsBridge invalidateHandlers];
+    }
+}
+
+- (void)adoptToolsBridge:(InterSecureToolsBridge *)bridge {
+    if (self.toolsBridge) {
+        NSLog(@"[InterSecureToolHostView] Ignoring adoptToolsBridge: a bridge was already resolved for this host.");
+        return;
+    }
+    self.toolsBridge = bridge;
+    self.ownsToolsBridge = NO;
+}
+
+/// Returns the adopted bridge if one was set, else lazily creates and owns one.
+- (InterSecureToolsBridge *)resolvedToolsBridge {
+    if (!self.toolsBridge) {
+        self.toolsBridge = [[InterSecureToolsBridge alloc] init];
+        self.ownsToolsBridge = YES;
+    }
+    return self.toolsBridge;
 }
 
 - (void)layout {
@@ -89,7 +115,7 @@
 - (void)activateActiveToolResponder {
     switch (self.activeToolKind) {
         case InterInterviewToolKindCodeEditor:
-            [self.toolsBridge focusCodeEditor];
+            [[self resolvedToolsBridge] focusCodeEditor];
             break;
         case InterInterviewToolKindWhiteboard:
             // The SwiftUI whiteboard hosting view manages its own first responder
@@ -123,7 +149,8 @@
     self.layer.masksToBounds = YES;
 
     // The Tool_Bridge owns the two SwiftUI-hosted leaf views for the session.
-    self.toolsBridge = [[InterSecureToolsBridge alloc] init];
+    // Allocated lazily (-resolvedToolsBridge) so a session-owned bridge injected
+    // via -adoptToolsBridge: before this point is never clobbered by an eager one.
 
     self.placeholderLabel = [NSTextField labelWithString:@"Choose Code or Whiteboard from Interview Controls. Only the active tool surface is shared."];
     self.placeholderLabel.textColor = [NSColor colorWithCalibratedWhite:0.76 alpha:1.0];
@@ -139,9 +166,9 @@
 - (NSView *)viewForToolKind:(InterInterviewToolKind)toolKind {
     switch (toolKind) {
         case InterInterviewToolKindCodeEditor:
-            return self.toolsBridge.codeEditorHostingView;
+            return [self resolvedToolsBridge].codeEditorHostingView;
         case InterInterviewToolKindWhiteboard:
-            return self.toolsBridge.whiteboardHostingView;
+            return [self resolvedToolsBridge].whiteboardHostingView;
         case InterInterviewToolKindNone:
         default:
             return nil;

@@ -82,6 +82,10 @@ static NSString *const kInterPreferGridLayoutKey = @"InterPreferGridLayout";
 /// Host-camera-locked badge (lock SF Symbol), shown when the host has locked this participant's camera.
 @property (nonatomic, strong) InterTileBadge *cameraLockedBadge;
 @property (nonatomic, assign) BOOL isHostCameraLocked;
+/// CANDIDATE MODE (interviewer-controlled toggle): persistent unlocked badge (lock.open
+/// SF Symbol), shown while the server reports this candidate as being in normal mode.
+@property (nonatomic, strong) InterTileBadge *candidateModeBadge;
+@property (nonatomic, assign) BOOL candidateNormalMode;
 /// When YES, this tile belongs to the meeting host. The moderation menu shows only pin/unpin.
 @property (nonatomic, assign) BOOL isHostParticipant;
 /// When YES, the local user is the meeting host and may assign or revoke co-host status.
@@ -255,6 +259,14 @@ static NSString *const kInterPreferGridLayoutKey = @"InterPreferGridLayout";
     self.cameraLockedBadge.hidden = YES;
     [self addSubview:self.cameraLockedBadge];
 
+    // CANDIDATE MODE (interviewer-controlled toggle): persistent unlocked badge,
+    // top-left next to the hand-raise badge.
+    self.candidateModeBadge = [[InterTileBadge alloc] initWithSymbolName:[InterDesignTokens symbolCandidateNormalMode]
+                                                                     tint:[InterDesignTokens accentGold]];
+    self.candidateModeBadge.hidden = YES;
+    self.candidateModeBadge.toolTip = @"Normal mode: Secure Interview restrictions are lifted";
+    [self addSubview:self.candidateModeBadge];
+
     return self;
 }
 
@@ -394,6 +406,12 @@ static NSString *const kInterPreferGridLayoutKey = @"InterPreferGridLayout";
     [self updateCamCaption];
 }
 
+- (void)setCandidateNormalMode:(BOOL)candidateNormalMode {
+    if (_candidateNormalMode == candidateNormalMode) return;
+    _candidateNormalMode = candidateNormalMode;
+    [self setBadge:self.candidateModeBadge visible:candidateNormalMode];
+}
+
 /// Show/hide the avatar placeholder. When YES, the video view is hidden and the
 /// circular initial badge is shown (participant present but camera off).
 - (void)setCameraOff:(BOOL)cameraOff {
@@ -485,6 +503,8 @@ static NSString *const kInterPreferGridLayoutKey = @"InterPreferGridLayout";
     }
     // Hand raise badge at top-left
     self.handRaiseBadge.frame = NSMakeRect(4, b.size.height - 28, 24, 24);
+    // CANDIDATE MODE normal-mode badge, top-left next to the hand-raise badge.
+    self.candidateModeBadge.frame = NSMakeRect(30, b.size.height - 28, 24, 24);
     // Mic-muted badge at bottom-right, just above the name label
     self.micMutedBadge.frame = NSMakeRect(b.size.width - 26, labelH + 2, 22, 22);
     // Co-host crown badge: top-right, below the moderation menu button
@@ -696,6 +716,15 @@ static NSString *const kInterPreferGridLayoutKey = @"InterPreferGridLayout";
             [menu addItem:makeCoHostItem];
         }
     }
+    // CANDIDATE MODE (interviewer-controlled toggle): only for an interview room's
+    // candidate tiles — never the host's own tile (handled above) or a co-host's.
+    if (self.interviewMode && !self.isHostParticipant && !self.isCoHost) {
+        if (self.candidateNormalMode) {
+            addItem(@"Return to Secure Interview Mode", @"candidateModeSecure");
+        } else {
+            addItem(@"Switch to Normal Mode", @"candidateModeNormal");
+        }
+    }
     addItem(@"Rename…", @"rename");
     [menu addItem:[NSMenuItem separatorItem]];
 
@@ -760,6 +789,10 @@ static NSString *const kInterPreferGridLayoutKey = @"InterPreferGridLayout";
 /// Persisted host-camera-locked flag per participant identity. Same rationale as
 /// coHostStates — survives layout mode changes that recreate tile views.
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *hostCameraLockStates;
+
+/// CANDIDATE MODE (interviewer-controlled toggle). Persisted normal-mode flag per
+/// candidate identity — same rationale as hostCameraLockStates.
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *candidateNormalModeStates;
 
 /// Persisted host-participant flag per participant identity. When YES for a given identity,
 /// that tile's moderation menu shows only pin/unpin (co-hosts cannot moderate the host).
@@ -919,6 +952,7 @@ static const CGFloat kPageIndicatorPadding   = 8.0;
     self.hostForcedSpotlightTileKeys = [NSMutableArray array];
     self.coHostStates               = [NSMutableDictionary dictionary];
     self.hostCameraLockStates       = [NSMutableDictionary dictionary];
+    self.candidateNormalModeStates  = [NSMutableDictionary dictionary];
     self.hostParticipantStates      = [NSMutableDictionary dictionary];
     self.cameraOffStates            = [NSMutableDictionary dictionary];
 
@@ -1357,6 +1391,24 @@ static const CGFloat kPageIndicatorPadding   = 8.0;
     }
 }
 
+// CANDIDATE MODE (interviewer-controlled toggle).
+- (void)setCandidateNormalMode:(BOOL)normal forParticipant:(NSString *)identity {
+    if (!identity || identity.length == 0) return;
+    // Persist so the flag survives tile teardown/recreation.
+    self.candidateNormalModeStates[identity] = @(normal);
+    InterRemoteVideoTileView *tile = self.tileViews[identity];
+    if (tile) {
+        tile.candidateNormalMode = normal;
+    }
+}
+
+- (void)clearAllCandidateModes {
+    [self.candidateNormalModeStates removeAllObjects];
+    for (InterRemoteVideoTileView *tile in self.tileViews.allValues) {
+        tile.candidateNormalMode = NO;
+    }
+}
+
 - (void)setHostForcedSpotlightTileKeys:(NSArray<NSString *> * _Nullable)tileKeys animated:(BOOL)animated {
     NSArray<NSString *> *incoming = tileKeys ?: @[];
 
@@ -1458,6 +1510,10 @@ static const CGFloat kPageIndicatorPadding   = 8.0;
         if (cameraLocked) tile.isHostCameraLocked = cameraLocked.boolValue;
         NSNumber *isHost = self.hostParticipantStates[key];
         if (isHost) tile.isHostParticipant = isHost.boolValue;
+        // CANDIDATE MODE (interviewer-controlled toggle): restore so the badge/menu
+        // survive tile recreation.
+        NSNumber *candidateNormalMode = self.candidateNormalModeStates[key];
+        if (candidateNormalMode) tile.candidateNormalMode = candidateNormalMode.boolValue;
         tile.localUserCanAssignCoHost = _localUserCanAssignCoHost;
         // Room-wide moderation facts feed the cause-derived mic menu on this tile.
         tile.globalMuteActive = _globalMuteActive;
