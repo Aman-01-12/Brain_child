@@ -339,6 +339,105 @@ enum InterAudioInputMatcher {
         activePresenceRightsContact        = ""
     }
 
+    // MARK: - CANDIDATE MODE (interviewer-controlled toggle)
+    //
+    // Server-authoritative, per-candidate-identity, per-connection fact. See
+    // design.md §5.1. The client only ever reads the server's answer and never
+    // decides it. Fresh identities on every join mean a rejoin always starts secure.
+
+    /// Candidate's interview mode as last answered by the server: "secure" | "normal".
+    /// KVO-observable so AppKit can swap the candidate's surface when it changes.
+    @objc public private(set) dynamic var activeCandidateMode: String = InterCandidateMode.secure
+
+    /// Bumped once per new connection. A write tagged with a stale generation (a late
+    /// reply belonging to an earlier connection) is dropped by `applyServerCandidateMode`.
+    private var candidateModeGeneration: UInt64 = 0
+
+    /// Test seam (AC10h): the current generation, so a test can construct a
+    /// deliberately-stale write. `@testable import inter` only.
+    var candidateModeGenerationForTesting: UInt64 { candidateModeGeneration }
+
+    /// Retry/revalidate helper (design.md §5.2). Lazy so a call/host room that never
+    /// needs it never creates one.
+    private lazy var candidateModeSync = InterCandidateModeSync(
+        fetch: { [weak self] done in self?.fetchCandidateModeForSync(done) },
+        apply: { [weak self] mode in self?.applyCandidateModeFromSync(mode) }
+    )
+
+    /// Clear the candidate-mode field for a NEW connection.
+    ///
+    /// Reset after the guards, never in handleTokenResponse/teardown: those run after
+    /// the server's answer or mid -enterMode:. Called directly after
+    /// `resetPresenceConsentForNewConnection()` at both connect entry points, so a
+    /// rejected double-connect cannot clear a live session's "normal" (AC10f).
+    private func resetCandidateModeForNewConnection() {
+        candidateModeGeneration &+= 1
+        candidateModeSync.cancel()
+        activeCandidateMode = InterCandidateMode.secure
+    }
+
+    /// Write the server's candidate-mode answer, unless it belongs to an earlier
+    /// connection. Internal (not private) so `@testable import inter` can call it
+    /// directly (AC10g/h) and so each connect branch can apply its own response.
+    /// A write happens only when the normalized value differs, so KVO fires only on
+    /// real changes.
+    func applyServerCandidateMode(_ raw: Any?, generation: UInt64) {
+        guard generation == candidateModeGeneration else { return }
+        let normalized = InterCandidateMode.normalized(raw)
+        if activeCandidateMode != normalized {
+            activeCandidateMode = normalized
+        }
+    }
+
+    /// Ask the server for this candidate's mode and apply the answer (via
+    /// `InterCandidateModeSync`). No-op for a host, a non-interview room, or while not
+    /// connected — only an interview candidate ever needs to ask.
+    @objc public func refreshCandidateModeFromServer() {
+        guard roomType == "interview", !isHost, connectionState == .connected else { return }
+        candidateModeSync.refresh()
+    }
+
+    /// Copies the lobby-status answer into the config and token store; must run
+    /// before connect(withToken:). The lobby path is the only one where the server's
+    /// candidate-mode answer reaches this controller from outside its own connect
+    /// flow (via AppDelegate's lobby poll), so this parsing lives here, in Swift, to
+    /// be unit-testable (AC10 i-j) and to route a JSON `null` safely through
+    /// `InterCandidateMode.normalized` instead of crashing a `String` property.
+    @objc public func prepareLobbyAdmission(_ response: [AnyHashable: Any]?,
+                                            configuration: InterRoomConfiguration) {
+        configuration.serverCandidateMode = InterCandidateMode.normalized(response?["candidateMode"])
+        if let token = response?["leaveToken"] as? String, !token.isEmpty {
+            tokenService.storeLeaveToken(token, forRoom: configuration.roomCode)
+        }
+    }
+
+    /// `InterCandidateModeSync`'s `fetch`: ask the token server for this candidate's
+    /// own mode. Any error or malformed response is a failure — the sync's own
+    /// three-strikes policy decides when to fall back to "secure".
+    private func fetchCandidateModeForSync(_ done: @escaping (Result<String, Error>) -> Void) {
+        guard let config = configuration else {
+            done(.failure(InterNetworkErrorCode.tokenFetchFailed.error(message: "No active room configuration")))
+            return
+        }
+        tokenService.fetchCandidateMode(serverURL: config.tokenServerURL,
+                                        roomCode: roomCode,
+                                        identity: localParticipantIdentity) { mode, _, error in
+            if let error = error {
+                done(.failure(error))
+            } else {
+                done(.success(mode ?? InterCandidateMode.secure))
+            }
+        }
+    }
+
+    /// `InterCandidateModeSync`'s `apply`: write the sync's answer under the CURRENT
+    /// generation. Safe because `InterCandidateModeSync.cancel()` (called in lockstep
+    /// with every generation bump) already drops any completion from an earlier
+    /// connection before this closure ever runs.
+    private func applyCandidateModeFromSync(_ mode: String) {
+        applyServerCandidateMode(mode, generation: candidateModeGeneration)
+    }
+
     // MARK: - Meeting Settings Helpers
 
     /// Apply meeting settings from a dictionary (used on the lobby-admitted path where
@@ -483,6 +582,11 @@ enum InterAudioInputMatcher {
         // room, so the previous room's consent is void. Placed after the two guards
         // above so a rejected double-connect cannot clear a live session's consent.
         resetPresenceConsentForNewConnection()
+        // CANDIDATE MODE (interviewer-controlled toggle). Reset after the guards,
+        // never in handleTokenResponse/teardown: those run after the server's answer
+        // or mid -enterMode:.
+        resetCandidateModeForNewConnection()
+        let candidateModeConnectGeneration = candidateModeGeneration
 
         setConnectionState(.connecting)
 
@@ -516,6 +620,10 @@ enum InterAudioInputMatcher {
                         // /meetings/:id/start never arms a room and returns no presence
                         // key, so this resolves to armed == false.
                         self.applyPresenceSettingsFromScheduledMeeting(r)
+                        // CANDIDATE MODE (interviewer-controlled toggle). Assigned
+                        // unconditionally, exactly like the create and join branches,
+                        // from this connection's own generation.
+                        self.applyServerCandidateMode(r.candidateMode, generation: candidateModeConnectGeneration)
                         // Apply the meeting-settings snapshot the server stored at
                         // schedule time (parity with the /room/join settings block).
                         // Without this, scheduled meetings ran on server defaults
@@ -578,6 +686,10 @@ enum InterAudioInputMatcher {
                             response?.presenceMonitoringArmed ?? false
                         self.activePresenceRegionEU   = configuration.candidateRegionEU
                         self.activePresenceUnder18    = configuration.candidateUnder18
+                        // CANDIDATE MODE (interviewer-controlled toggle). /room/create
+                        // returns no candidateMode — the creator is never a candidate —
+                        // so this resolves to the parsed default "secure".
+                        self.applyServerCandidateMode(response?.candidateMode, generation: candidateModeConnectGeneration)
                     }
                 }
                 self?.handleTokenResponse(
@@ -630,6 +742,10 @@ enum InterAudioInputMatcher {
                         self.activePresenceDetectorVersion      = r.presenceDetectorVersion
                         self.activePresenceThresholds           = r.presenceThresholds
                         self.activePresenceRightsContact        = r.presenceRightsContact
+                        // CANDIDATE MODE (interviewer-controlled toggle). Assigned HERE,
+                        // inside the same main-queue block the other join-response
+                        // assignments rely on, from this connection's own generation.
+                        self.applyServerCandidateMode(r.candidateMode, generation: candidateModeConnectGeneration)
                         // The server restores host status when the original host
                         // rejoins (matched by authenticated userId). Reflect it so the
                         // returning host's client shows host UI again.
@@ -676,6 +792,13 @@ enum InterAudioInputMatcher {
         // caller has already applied this room's settings dict (and with it the arming
         // block) via -applyMeetingSettingsFromDict, and that dict carries no consent.
         resetPresenceConsentForNewConnection()
+        // CANDIDATE MODE (interviewer-controlled toggle). Reset after the guards,
+        // never in handleTokenResponse/teardown.
+        resetCandidateModeForNewConnection()
+        // Applied after the reset; applyMeetingSettingsFromDict runs before connect and
+        // would be clobbered. `prepareLobbyAdmission` already wrote this value onto
+        // `configuration` before this call, via AppDelegate's lobby glue.
+        applyServerCandidateMode(configuration.serverCandidateMode, generation: candidateModeGeneration)
         setConnectionState(.connecting)
 
         interLogInfo(InterLog.networking, "RoomController: connecting with existing token (lobby admitted, identity=%{public}@)",
@@ -936,6 +1059,11 @@ enum InterAudioInputMatcher {
 
         // Cancel token refresh timer
         cancelTokenRefreshTimer()
+
+        // CANDIDATE MODE (interviewer-controlled toggle). Stops the retry/revalidate
+        // timers without touching activeCandidateMode — the next connect's reset does
+        // that, not teardown.
+        candidateModeSync.cancel()
 
         // Stop memory pressure monitor
         stopMemoryPressureMonitor()

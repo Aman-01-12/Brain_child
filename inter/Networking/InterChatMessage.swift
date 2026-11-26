@@ -176,6 +176,11 @@ import Foundation
     /// extraData["enabled"] = "1" (lobby on) or "0" (lobby off). Broadcast to all —
     /// other moderators sync their in-call lobby toggle so two moderators stay in agreement.
     case lobbyStateChanged = 52
+
+    /// Interviewer changed a candidate's interview mode. `targetIdentity` names the
+    /// candidate; `extraData["mode"]` is untrusted and never applied — the receiver
+    /// only treats this as a reason to ask the server for the real answer.
+    case candidateModeChanged = 53
 }
 
 // MARK: - Chat Message

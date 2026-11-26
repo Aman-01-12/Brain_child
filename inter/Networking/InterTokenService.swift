@@ -50,8 +50,13 @@ import CryptoKit
     // See .agents/tasks/presence-monitoring/REMOVAL.md.
     /// Whether the server armed presence monitoring for this room. Default false.
     @objc public let presenceMonitoringArmed: Bool
+    /// The candidate's interview mode for the scheduled-start path. `/room/create`
+    /// returns no such key — the creator is never a candidate — so this stays at its
+    /// "secure" default there; `startScheduledMeeting`'s parser reads the server's
+    /// answer through `InterCandidateMode.normalized`.
+    @objc public let candidateMode: String
 
-    @objc public init(roomCode: String, roomName: String, token: String, serverURL: String, roomType: String = "call", isHost: Bool = false, roomSettings: [String: Any]? = nil, presenceMonitoringArmed: Bool = false) {
+    @objc public init(roomCode: String, roomName: String, token: String, serverURL: String, roomType: String = "call", isHost: Bool = false, roomSettings: [String: Any]? = nil, presenceMonitoringArmed: Bool = false, candidateMode: String = InterCandidateMode.secure) {
         self.roomCode = roomCode
         self.roomName = roomName
         self.token = token
@@ -60,6 +65,7 @@ import CryptoKit
         self.isHost = isHost
         self.roomSettings = roomSettings
         self.presenceMonitoringArmed = presenceMonitoringArmed
+        self.candidateMode = candidateMode
         super.init()
     }
 }
@@ -123,6 +129,11 @@ import CryptoKit
     /// Address a candidate may use to request a copy or deletion of their events.
     @objc public let presenceRightsContact: String
 
+    /// The candidate's interview mode, as the server answered on this join. Defaults
+    /// to "secure" when missing or malformed (AC13) — a missing, expired or unknown
+    /// entry must never unlock a candidate.
+    @objc public let candidateMode: String
+
     @objc public init(roomName: String,
                       token: String,
                       serverURL: String,
@@ -147,7 +158,8 @@ import CryptoKit
                       presenceMultipleFacesEnabled: Bool = false,
                       presenceDetectorVersion: String = "",
                       presenceThresholds: String = "",
-                      presenceRightsContact: String = "") {
+                      presenceRightsContact: String = "",
+                      candidateMode: String = InterCandidateMode.secure) {
         self.roomName             = roomName
         self.token                = token
         self.serverURL            = serverURL
@@ -173,6 +185,7 @@ import CryptoKit
         self.presenceDetectorVersion      = presenceDetectorVersion
         self.presenceThresholds           = presenceThresholds
         self.presenceRightsContact        = presenceRightsContact
+        self.candidateMode                = candidateMode
         super.init()
     }
 }
@@ -1190,6 +1203,11 @@ private struct TokenCacheEntry {
                 let presenceThresholds  = json["presenceThresholds"] as? String ?? ""
                 let presenceRights      = json["presenceRightsContact"] as? String ?? ""
 
+                // CANDIDATE MODE (interviewer-controlled toggle). Missing or malformed
+                // normalizes to "secure" — a missing, expired or unknown entry must
+                // never unlock a candidate (AC13).
+                let candidateMode = InterCandidateMode.normalized(json["candidateMode"])
+
                 let response = InterJoinRoomResponse(
                     roomName: roomName,
                     token: token,
@@ -1215,7 +1233,8 @@ private struct TokenCacheEntry {
                     presenceMultipleFacesEnabled: presenceMultiFaces,
                     presenceDetectorVersion: presenceDetector,
                     presenceThresholds: presenceThresholds,
-                    presenceRightsContact: presenceRights
+                    presenceRightsContact: presenceRights,
+                    candidateMode: candidateMode
                 )
                 interLogInfo(InterLog.networking, "Token: room joined (code=***, type=%{public}@)", responseRoomType)
                 self?.completeOnMain { completion(response, nil) }
@@ -1765,6 +1784,147 @@ private struct TokenCacheEntry {
         taskRef = task
         trackTask(task)
         task.resume()
+    }
+
+    // MARK: Candidate mode (interviewer-controlled toggle)
+    //
+    // Candidate-side calls authenticate with the single-use-per-room `Leave-Token`,
+    // same precedent as the presence block above. `performPresenceRequest` is
+    // provisional and requires a body, so a GET self-read needs its own helper with
+    // an optional one.
+
+    /// Candidate-side request with the `Leave-Token` header. `body` is nil for a GET.
+    /// Completion runs on the URLSession queue with (parsed JSON, HTTP status, error);
+    /// callers hop to main themselves via `completeOnMain`. Never logs the token or
+    /// the identity.
+    private func performLeaveTokenRequest(url urlString: String,
+                                          method: String,
+                                          body: [String: Any]?,
+                                          leaveToken: String,
+                                          completion: @escaping ([String: Any]?, Int, NSError?) -> Void) {
+        guard let url = URL(string: urlString) else {
+            completion(nil, 0, InterNetworkErrorCode.tokenFetchFailed.error(message: "Invalid candidate-mode URL"))
+            return
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue(leaveToken, forHTTPHeaderField: "Leave-Token")
+        if let body = body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        }
+
+        var taskRef: URLSessionDataTask?
+        let task = session.dataTask(with: request) { [weak self] data, response, error in
+            guard let self = self else { return }
+            if let t = taskRef { self.untrackTask(t) }
+
+            if let error = error {
+                completion(nil, 0, InterNetworkErrorCode.serverUnreachable.error(
+                    message: "Candidate-mode request failed", underlyingError: error as NSError))
+                return
+            }
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let json = data.flatMap { self.parseJSON($0) }
+            completion(json, status, nil)
+        }
+        taskRef = task
+        trackTask(task)
+        task.resume()
+    }
+
+    /// GET this candidate's own mode. Candidate path — `Leave-Token`. Any transport
+    /// error, non-200 or malformed body yields a nil mode so the caller's own
+    /// three-strikes fallback (`InterCandidateModeSync`) lands on "secure".
+    @objc public func fetchCandidateMode(serverURL: String,
+                                         roomCode: String,
+                                         identity: String,
+                                         completion: @escaping (String?, Int, NSError?) -> Void) {
+        guard let leaveToken = storedLeaveToken(forRoom: roomCode), !leaveToken.isEmpty else {
+            let error = InterNetworkErrorCode.tokenFetchFailed.error(message: "No leave token for candidate-mode read")
+            completeOnMain { completion(nil, 0, error) }
+            return
+        }
+        var components = URLComponents(string: "\(serverURL)/room/candidate-mode/self")
+        components?.queryItems = [URLQueryItem(name: "roomCode", value: roomCode),
+                                   URLQueryItem(name: "identity", value: identity)]
+        guard let url = components?.url else {
+            let error = InterNetworkErrorCode.tokenFetchFailed.error(message: "Invalid candidate-mode self URL")
+            completeOnMain { completion(nil, 0, error) }
+            return
+        }
+
+        performLeaveTokenRequest(url: url.absoluteString, method: "GET", body: nil,
+                                 leaveToken: leaveToken) { [weak self] json, status, error in
+            guard let self = self else { return }
+            if let error = error {
+                interLogError(InterLog.networking, "Token: candidate-mode self-read failed (status=%d)", status)
+                self.completeOnMain { completion(nil, status, error) }
+                return
+            }
+            guard status == 200, let mode = json?["mode"] as? String else {
+                let err = InterNetworkErrorCode.tokenFetchFailed.error(
+                    message: "Candidate-mode self-read rejected (status \(status))")
+                self.completeOnMain { completion(nil, status, err) }
+                return
+            }
+            self.completeOnMain { completion(mode, status, nil) }
+        }
+    }
+
+    /// Ask the server whether the candidate may attach a share of `surfaceKind`
+    /// ("tool" | "window" | "screen") before starting it. Candidate path —
+    /// `Leave-Token`. A 403 `CANDIDATE_SHARE_LOCKED` is the server's normal "not yet"
+    /// answer, not a transport failure, so it reports `(false, "CANDIDATE_SHARE_LOCKED", nil)`.
+    @objc public func requestCandidateShareAttach(serverURL: String,
+                                                   roomCode: String,
+                                                   identity: String,
+                                                   surfaceKind: String,
+                                                   completion: @escaping (Bool, String?, NSError?) -> Void) {
+        guard let leaveToken = storedLeaveToken(forRoom: roomCode), !leaveToken.isEmpty else {
+            let error = InterNetworkErrorCode.tokenFetchFailed.error(message: "No leave token for share-attach")
+            completeOnMain { completion(false, nil, error) }
+            return
+        }
+        let body: [String: Any] = ["roomCode": roomCode, "identity": identity, "surfaceKind": surfaceKind]
+
+        performLeaveTokenRequest(url: "\(serverURL)/room/candidate-mode/share-attach",
+                                 method: "POST", body: body,
+                                 leaveToken: leaveToken) { [weak self] json, status, error in
+            guard let self = self else { return }
+            if let error = error {
+                self.completeOnMain { completion(false, nil, error) }
+                return
+            }
+            if status == 200, (json?["allowed"] as? Bool) == true {
+                self.completeOnMain { completion(true, nil, nil) }
+                return
+            }
+            if status == 403, let code = json?["code"] as? String {
+                self.completeOnMain { completion(false, code, nil) }
+                return
+            }
+            let err = InterNetworkErrorCode.tokenFetchFailed.error(
+                message: "Share-attach rejected (status \(status))")
+            self.completeOnMain { completion(false, nil, err) }
+        }
+    }
+
+    /// Store a per-room leave token issued outside create/join (lobby admission,
+    /// scheduled start). Internal, not `@objc` — only
+    /// `InterRoomController.prepareLobbyAdmission` calls it. Never logs the token.
+    func storeLeaveToken(_ token: String, forRoom roomCode: String) {
+        cacheQueue.async { [weak self] in
+            self?.leaveTokenStore[roomCode] = token
+        }
+    }
+
+    /// Read the stored leave token without consuming it. Internal test seam for
+    /// AC10 (i)-(j): because the write above is `async` on this same serial queue, a
+    /// `sync` read afterwards always observes it.
+    func storedLeaveToken(forRoom roomCode: String) -> String? {
+        return cacheQueue.sync { leaveTokenStore[roomCode] }
     }
 
     /// Refresh a token for an active participant. [G7]
@@ -2706,6 +2866,11 @@ private struct TokenCacheEntry {
                 self.cacheQueue.async { self.leaveTokenStore[roomCode] = leaveToken }
             }
 
+            // CANDIDATE MODE (interviewer-controlled toggle). Missing or malformed
+            // normalizes to "secure" — a missing, expired or unknown entry must
+            // never unlock a candidate (AC13).
+            let candidateMode = InterCandidateMode.normalized(json["candidateMode"])
+
             let response = InterCreateRoomResponse(
                 roomCode: roomCode,
                 roomName: roomName,
@@ -2713,7 +2878,8 @@ private struct TokenCacheEntry {
                 serverURL: wsURL,
                 roomType: responseRoomType,
                 isHost: responseIsHost,
-                roomSettings: json["roomSettings"] as? [String: Any]
+                roomSettings: json["roomSettings"] as? [String: Any],
+                candidateMode: candidateMode
             )
             interLogInfo(InterLog.networking, "Token: scheduled meeting started (code=***)")
             self.completeOnMain { completion(response, nil) }

@@ -201,6 +201,14 @@ import LiveKit
     /// Host changed the "allow co-host local recording" setting.
     @objc optional func moderationControllerAllowCoHostLocalRecordingChanged(
         _ controller: InterModerationController, allowed: Bool)
+
+    /// The interviewer's candidate-mode snapshot changed (after `setCandidateMode` or
+    /// `refreshCandidateModes`). The tile UI re-reads `candidateNormalModeIdentities`.
+    @objc optional func moderationControllerCandidateModesDidChange(_ controller: InterModerationController)
+
+    /// A `.candidateModeChanged` signal targeted the LOCAL candidate. The receiver
+    /// should ask the server for its own mode — never apply the signal's payload.
+    @objc optional func moderationControllerLocalCandidateModeSignalled(_ controller: InterModerationController)
 }
 
 // MARK: - InterModerationController
@@ -233,6 +241,11 @@ import LiveKit
 
     /// Whether the local participant is suspended.
     @objc public private(set) dynamic var isLocalSuspended: Bool = false
+
+    /// Candidate identities the server currently reports as "normal" mode. Populated
+    /// from `setCandidateMode`'s own response and `refreshCandidateModes()`'s GET
+    /// snapshot — never from a DataChannel signal's payload. Cleared in attach()/detach().
+    @objc public private(set) var candidateNormalModeIdentities: Set<String> = []
 
     /// Whether all participants are currently muted (host-side toggle state).
     @objc public private(set) dynamic var isAllMuted: Bool = false
@@ -302,6 +315,7 @@ import LiveKit
         self.localDisplayName = displayName
         self.serverURL = serverURL
         self.roomCode = roomCode
+        self.candidateNormalModeIdentities = []
 
         // Parse local role from room controller's host status
         if roomController.isHost {
@@ -325,6 +339,7 @@ import LiveKit
         coHostLocalRecordingAllowed = false
         isMeetingLocked = false
         isLocalSuspended = false
+        candidateNormalModeIdentities = []
         isAllMuted = false
         forceSpotlightIdentity = ""
         forceSpotlightIdentities = []
@@ -966,6 +981,88 @@ import LiveKit
         interLogInfo(InterLog.room, "ModerationController: denied screen share for %{private}@", identity)
     }
 
+    // MARK: - Candidate Mode (interviewer-controlled toggle)
+
+    /// Whether the server currently reports `identity` as being in "normal" mode.
+    @objc public func isCandidateInNormalMode(_ identity: String) -> Bool {
+        return candidateNormalModeIdentities.contains(identity)
+    }
+
+    /// Set a candidate's interview mode. Server-authoritative + DataChannel signal.
+    ///
+    /// Client guard (UI only, strictly host — co-hosts are excluded per FR2, unlike
+    /// most moderation actions): the server re-checks this authoritatively
+    /// (design.md §4.4 step 4), so this only fails fast with a clear message.
+    @objc public func setCandidateMode(identity: String, normal: Bool,
+                                       completion: @escaping (Bool, NSError?) -> Void) {
+        guard localRole == .host, roomController?.roomType == "interview" else {
+            completion(false, makeError("Insufficient permissions"))
+            return
+        }
+
+        let requestedMode = normal ? InterCandidateMode.normal : InterCandidateMode.secure
+        let body: [String: Any] = [
+            "roomCode": roomCode,
+            "callerIdentity": localIdentity,
+            "targetIdentity": identity,
+            "mode": requestedMode,
+        ]
+
+        performPOST(endpoint: "/room/candidate-mode", body: body) { [weak self] result in
+            guard let self = self else { return }
+            switch result {
+            case .success(let data):
+                // Update from the RESPONSE's mode, not the request — the server is
+                // authoritative even over what this client just asked for.
+                let responseMode = InterCandidateMode.normalized(self.parseJSON(data)?["mode"])
+                self.completeOnMain {
+                    if responseMode == InterCandidateMode.normal {
+                        self.candidateNormalModeIdentities.insert(identity)
+                    } else {
+                        self.candidateNormalModeIdentities.remove(identity)
+                    }
+                    self.sendControlSignal(type: .candidateModeChanged, targetIdentity: identity,
+                                          extraData: ["mode": responseMode])
+                    self.delegate?.moderationControllerCandidateModesDidChange?(self)
+                    completion(true, nil)
+                }
+            case .failure(let error):
+                self.completeOnMain { completion(false, error) }
+            }
+        }
+    }
+
+    /// GET the room's candidate-mode snapshot and replace the set. Any moderator may
+    /// call this (co-hosts included, so a co-host's badge stays correct too).
+    @objc public func refreshCandidateModes() {
+        let query = ["roomCode": roomCode, "callerIdentity": localIdentity]
+        performGET(endpoint: "/room/candidate-mode", query: query) { [weak self] result in
+            guard let self = self else { return }
+            switch result {
+            case .success(let data):
+                let modes = self.parseJSON(data)?["modes"] as? [String: String] ?? [:]
+                let normalIdentities = Set(modes.filter { $0.value == InterCandidateMode.normal }.keys)
+                self.completeOnMain {
+                    self.candidateNormalModeIdentities = normalIdentities
+                    self.delegate?.moderationControllerCandidateModesDidChange?(self)
+                }
+            case .failure(let error):
+                interLogError(InterLog.room, "ModerationController: refreshCandidateModes failed: %{public}@",
+                             error.localizedDescription)
+            }
+        }
+    }
+
+    /// Whether a `.candidateModeChanged` signal should be treated as a reason to ask
+    /// the server — never as a reason to apply its payload. Factored out of the
+    /// receive-path gate so AC12 can test it directly, without a live room: a
+    /// non-moderator sender never triggers anything; a moderator sender does, whether
+    /// the signal targets the local identity (the candidate asks about itself) or
+    /// another identity (a fellow moderator refreshes its snapshot).
+    static func shouldRefetchCandidateMode(senderRole: InterParticipantRole, targetIsLocal: Bool) -> Bool {
+        return InterPermissionMatrix.role(senderRole, hasPermission: .canMuteOthers)
+    }
+
     // MARK: - Lock Meeting (9.2.6)
 
     /// Lock the meeting (prevent new joins). Server-authoritative + DataChannel broadcast.
@@ -1474,6 +1571,7 @@ import LiveKit
         .liftCameraLockOne, .liftCameraLockAll,
         .screenshareModeChanged,
         .lobbyStateChanged,
+        .candidateModeChanged,
     ]
 
     public func handleControlSignal(_ signal: InterControlSignal) {
@@ -1868,6 +1966,21 @@ import LiveKit
                 delegate?.moderationController?(self, receivedLobbyStateChange: enabled)
             }
 
+        case .candidateModeChanged:
+            // The signal only means "ask the server"; extraData["mode"] is untrusted
+            // and never applied. The generic hostOnlySignalTypes gate above already
+            // discarded an unprivileged non-local sender; this per-case gate is
+            // factored out as `shouldRefetchCandidateMode` so it is directly testable.
+            let senderRole = senderIsLocal ? localRole
+                : (roomController?.role(forParticipantIdentity: signal.senderIdentity) ?? .participant)
+            if Self.shouldRefetchCandidateMode(senderRole: senderRole, targetIsLocal: targetIsLocal) {
+                if targetIsLocal {
+                    delegate?.moderationControllerLocalCandidateModeSignalled?(self)
+                } else {
+                    refreshCandidateModes()
+                }
+            }
+
         case .stopScreenShare:
             // A targeted signal asking the local participant to stop their active screen share.
             // Validate:
@@ -1993,6 +2106,47 @@ import LiveKit
         // rejoins — the root cause of "block mic / stop video stopped working"
         // after a failed co-host promote. performAuthenticatedRequest sets the
         // Authorization header itself.
+        tokenService.performAuthenticatedRequest(request) { [weak self] data, response, error in
+            if let error = error {
+                completion(.failure(error as NSError))
+                return
+            }
+
+            guard let httpResponse = response as? HTTPURLResponse,
+                  let data = data else {
+                completion(.failure(self?.makeError("No response from server") ?? NSError(domain: "InterModeration", code: -1)))
+                return
+            }
+
+            if (200..<300).contains(httpResponse.statusCode) {
+                completion(.success(data))
+            } else {
+                let errorMsg = self?.parseJSON(data)?["error"] as? String ?? "Server error \(httpResponse.statusCode)"
+                completion(.failure(self?.makeError(errorMsg) ?? NSError(domain: "InterModeration", code: -1)))
+            }
+        }
+    }
+
+    private func performGET(endpoint: String,
+                            query: [String: String],
+                            completion: @escaping (Result<Data, NSError>) -> Void) {
+        var components = URLComponents(string: "\(serverURL)\(endpoint)")
+        components?.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) }
+        guard let url = components?.url else {
+            completion(.failure(makeError("Invalid URL: \(serverURL)\(endpoint)")))
+            return
+        }
+
+        guard let tokenService = roomController?.tokenService else {
+            completion(.failure(makeError("No active session for moderation request")))
+            return
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+
+        // Route through the token service's authenticated path for the same reason
+        // performPOST does: a silent refresh-and-retry on an expired access token.
         tokenService.performAuthenticatedRequest(request) { [weak self] data, response, error in
             if let error = error {
                 completion(.failure(error as NSError))

@@ -667,7 +667,8 @@ import LiveKit
              .requestCameraUnlock, .approveCameraUnlock, .denyCameraUnlock,
              .requestMicUnlock, .approveMicUnlock, .denyMicUnlock,
              .stopScreenShare, .stopScreenShareAll, .shareConflictPolicyChanged,
-             .renameParticipant, .allowCoHostLocalRecording, .lobbyStateChanged:
+             .renameParticipant, .allowCoHostLocalRecording, .lobbyStateChanged,
+             .candidateModeChanged:
             guard signal.senderIdentity != localIdentity else { return }
             moderationController?.handleControlSignal(signal)
 

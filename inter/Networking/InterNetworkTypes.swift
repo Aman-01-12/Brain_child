@@ -231,6 +231,16 @@ enum InterMicrophoneNetworkAction {
     /// monitoring off (research memo §7.9 item 8). Default false.
     @objc public var candidateUnder18: Bool
 
+    // -----------------------------------------------------------------------
+    // CANDIDATE MODE (interviewer-controlled toggle)
+    // -----------------------------------------------------------------------
+
+    /// The server's candidate-mode answer for the lobby-admitted path, filled in by
+    /// `InterRoomController.prepareLobbyAdmission(_:configuration:)` before
+    /// `connect(withToken:…)` copies it. Empty on every other path — those read the
+    /// server's answer directly from the create/join/scheduled-start response.
+    @objc public var serverCandidateMode: String
+
     @objc public init(serverURL: String,
                       tokenServerURL: String,
                       roomCode: String = "",
@@ -263,6 +273,7 @@ enum InterMicrophoneNetworkAction {
         self.presenceMonitoring = false
         self.candidateRegionEU = false
         self.candidateUnder18 = false
+        self.serverCandidateMode = ""
         super.init()
     }
 
@@ -294,6 +305,7 @@ enum InterMicrophoneNetworkAction {
         copy.presenceMonitoring   = presenceMonitoring
         copy.candidateRegionEU    = candidateRegionEU
         copy.candidateUnder18     = candidateUnder18
+        copy.serverCandidateMode  = serverCandidateMode
         return copy
     }
 
