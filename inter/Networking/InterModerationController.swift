@@ -1055,12 +1055,18 @@ import LiveKit
 
     /// Whether a `.candidateModeChanged` signal should be treated as a reason to ask
     /// the server — never as a reason to apply its payload. Factored out of the
-    /// receive-path gate so AC12 can test it directly, without a live room: a
-    /// non-moderator sender never triggers anything; a moderator sender does, whether
-    /// the signal targets the local identity (the candidate asks about itself) or
-    /// another identity (a fellow moderator refreshes its snapshot).
-    static func shouldRefetchCandidateMode(senderRole: InterParticipantRole, targetIsLocal: Bool) -> Bool {
-        return InterPermissionMatrix.role(senderRole, hasPermission: .canMuteOthers)
+    /// receive-path gate so AC12 can test it directly, without a live room: when the
+    /// signal targets the local identity (the candidate asking about itself), it is
+    /// always worth asking, because the generic `hostOnlySignalTypes` gate has already
+    /// verified the sender is a moderator before this case runs. When the signal
+    /// targets someone else, only a local participant who can itself moderate
+    /// (`.canMuteOthers`) — a fellow co-host refreshing its own badge snapshot — has
+    /// any use for the moderator-only snapshot; a bystander candidate must not call it.
+    static func shouldRefetchCandidateMode(targetIsLocal: Bool, localRole: InterParticipantRole) -> Bool {
+        if targetIsLocal {
+            return true
+        }
+        return InterPermissionMatrix.role(localRole, hasPermission: .canMuteOthers)
     }
 
     // MARK: - Lock Meeting (9.2.6)
@@ -1971,9 +1977,11 @@ import LiveKit
             // and never applied. The generic hostOnlySignalTypes gate above already
             // discarded an unprivileged non-local sender; this per-case gate is
             // factored out as `shouldRefetchCandidateMode` so it is directly testable.
-            let senderRole = senderIsLocal ? localRole
-                : (roomController?.role(forParticipantIdentity: signal.senderIdentity) ?? .participant)
-            if Self.shouldRefetchCandidateMode(senderRole: senderRole, targetIsLocal: targetIsLocal) {
+            // It checks the LOCAL participant's own role for the "targets someone
+            // else" branch — not the sender's, which the outer gate already verified —
+            // so a bystander candidate doesn't call the moderator-only snapshot on
+            // every other candidate's toggle.
+            if Self.shouldRefetchCandidateMode(targetIsLocal: targetIsLocal, localRole: localRole) {
                 if targetIsLocal {
                     delegate?.moderationControllerLocalCandidateModeSignalled?(self)
                 } else {

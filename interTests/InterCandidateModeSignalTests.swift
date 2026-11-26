@@ -6,14 +6,19 @@
 //
 // What each test pins down:
 //
-//   1. testShouldRefetch_nonModeratorSender_isFalse
+//   1. testShouldRefetch_targetingSomeoneElse_falseForNonModeratorLocalRole
 //      — `InterModerationController.shouldRefetchCandidateMode` (the pure
-//        predicate factored out of the receive-path gate) returns false for a
-//        non-moderator sender, whichever identity the signal targets.
-//   2. testShouldRefetch_moderatorSender_isTrue
-//      — the same predicate returns true for a moderator sender, both when
-//        targeting the local identity (the candidate asking about itself) and
-//        when targeting someone else (a fellow moderator's snapshot refresh).
+//        predicate factored out of the receive-path gate) returns false when
+//        the signal targets someone else and the LOCAL participant's own role
+//        cannot moderate — a bystander candidate must not call the
+//        moderator-only snapshot on another candidate's toggle.
+//   2. testShouldRefetch_targetingSomeoneElse_trueForModeratorLocalRole /
+//      testShouldRefetch_targetingLocal_isAlwaysTrueRegardlessOfLocalRole
+//      — the same predicate returns true when the signal targets someone else
+//        and the local role can moderate (a fellow co-host's snapshot
+//        refresh), and unconditionally true when the signal targets the local
+//        identity (the candidate asking about itself), since the generic
+//        `hostOnlySignalTypes` gate has already verified the sender by then.
 //   3. testHandleControlSignal_fromNonModeratorSender_doesNotNotifyEitherPath
 //      — through the REAL receive path (`attach` + `handleControlSignal`, no
 //        live LiveKit room so `role(forParticipantIdentity:)` resolves to
@@ -87,26 +92,38 @@ final class InterCandidateModeSignalTests: XCTestCase {
         super.tearDown()
     }
 
-    // MARK: - 1. Pure predicate: non-moderator sender
+    // MARK: - 1. Pure predicate: targeting someone else, bystander local role
 
-    func testShouldRefetch_nonModeratorSender_isFalse() {
+    func testShouldRefetch_targetingSomeoneElse_falseForNonModeratorLocalRole() {
+        // A candidate who isn't the one being switched must not call the
+        // moderator-only snapshot just because some other candidate's mode changed.
         XCTAssertFalse(InterModerationController.shouldRefetchCandidateMode(
-            senderRole: .participant, targetIsLocal: true))
+            targetIsLocal: false, localRole: .participant))
         XCTAssertFalse(InterModerationController.shouldRefetchCandidateMode(
-            senderRole: .participant, targetIsLocal: false))
-        XCTAssertFalse(InterModerationController.shouldRefetchCandidateMode(
-            senderRole: .presenter, targetIsLocal: true))
+            targetIsLocal: false, localRole: .presenter))
     }
 
-    // MARK: - 2. Pure predicate: moderator sender
+    // MARK: - 2. Pure predicate: targeting someone else, moderator local role
 
-    func testShouldRefetch_moderatorSender_isTrue() {
-        // Targeting the local identity — the candidate asking the server about itself.
+    func testShouldRefetch_targetingSomeoneElse_trueForModeratorLocalRole() {
+        // A fellow moderator refreshing its own badge snapshot.
         XCTAssertTrue(InterModerationController.shouldRefetchCandidateMode(
-            senderRole: .host, targetIsLocal: true))
-        // Targeting someone else — a fellow moderator refreshing its own snapshot.
+            targetIsLocal: false, localRole: .host))
         XCTAssertTrue(InterModerationController.shouldRefetchCandidateMode(
-            senderRole: .coHost, targetIsLocal: false))
+            targetIsLocal: false, localRole: .coHost))
+    }
+
+    // MARK: - 2b. Pure predicate: targeting the local identity is always true
+
+    func testShouldRefetch_targetingLocal_isAlwaysTrueRegardlessOfLocalRole() {
+        // By the time this case runs, the generic hostOnlySignalTypes gate has
+        // already verified the sender is a moderator, so a signal about the local
+        // identity is always worth asking the server about, whatever the local
+        // participant's own role is (it's the candidate asking about itself).
+        XCTAssertTrue(InterModerationController.shouldRefetchCandidateMode(
+            targetIsLocal: true, localRole: .participant))
+        XCTAssertTrue(InterModerationController.shouldRefetchCandidateMode(
+            targetIsLocal: true, localRole: .host))
     }
 
     // MARK: - 3. Real receive path: non-moderator sender is discarded
