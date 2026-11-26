@@ -88,6 +88,7 @@ const tiers = require('./tiers');
 const presenceConfig = require('./presenceConfig');
 const { createPresenceRouter } = require('./presence');
 const { createPresenceSweeper } = require('./presenceRetention');
+const { createCandidateModeRouter, createCandidateModeStore, readCandidateMode, roomCandidateModeKey } = require('./candidateMode');
 
 const app = express();
 
@@ -2325,6 +2326,41 @@ const presenceRouter = createPresenceRouter({
 });
 app.use('/presence', presenceRouter);
 
+// Candidate mode (interview Secure Mode <-> normal call toggle): the backend
+// holds each candidate's mode and gates window/screen sharing on it. Mounted
+// here, next to presence, because its deps (validateModerator, getRoomData,
+// the key helpers, roomService, TrackSource) are already in scope.
+const candidateModeStore = createCandidateModeStore(redis, ROOM_CODE_EXPIRY_SECONDS);
+const candidateModeRouter = createCandidateModeRouter({
+  store: candidateModeStore,
+  redis,
+  auditLog: auth.auditLog,
+  requireAuth: auth.requireAuth,
+  validateModerator,
+  getRoomData,
+  getParticipantRole,
+  isModeratorRole,
+  roomParticipantsKey,
+  roomLeaveTokenKey,
+  roomUserBindingKey,
+  constantTimeEqual,
+  roomService,
+  TrackSource,
+  rateLimitRoomAction,
+});
+app.use('/room/candidate-mode', candidateModeRouter);
+
+/// Read a candidate's mode for a connect-path response, defaulting to secure
+/// on any Redis error so the join/admit/start response never fails on this.
+async function readCandidateModeSafe(code, identity) {
+  try {
+    return await readCandidateMode(redis, code, identity);
+  } catch (err) {
+    console.warn(`[candidate-mode] join read failed: code=${code} identity=${identity}: ${err.message}`);
+    return 'secure';
+  }
+}
+
 // Purges presence rows whose per-row retention clock has come due and closes
 // sessions that stopped reporting. Scheduled in the require.main block below.
 const sweepPresenceRetention = createPresenceSweeper({
@@ -2375,6 +2411,10 @@ async function admitAllFromLobby(code, roomData) {
       // candidate of a hiring host's room is entitled too (R7.2, R9.1).
       const metadata = { role: 'participant', tools: toolsEntitlement(roomData.hostTier) };
       const jwt = await createToken(memberIdentity, memberDisplayName, roomData.roomName, false, metadata);
+
+      // Same leave token as /room/join, so candidate endpoints work on every connect path.
+      const memberLeaveToken = crypto.randomBytes(32).toString('hex');
+      await redis.set(roomLeaveTokenKey(code, memberIdentity), memberLeaveToken, 'EX', ROOM_CODE_EXPIRY_SECONDS);
 
       // Store admit status for polling
       await redis.set(`room:${code}:lobby:${memberIdentity}:status`, 'admitted', 'EX', 300);
@@ -2894,6 +2934,12 @@ app.post('/room/join', rateLimitJoin, async (req, res) => {
       presenceRightsContact:        presenceConfig.rightsContact(),
     } : {};
 
+    // Candidate mode (secure/normal) for interview rooms only — absent for a
+    // call room so the response shape is unchanged for everyone else.
+    const candidateMode = (roomData.roomType === 'interview')
+      ? await readCandidateModeSafe(code, identity)
+      : undefined;
+
     res.json({
       roomName: roomData.roomName,
       token: jwt,
@@ -2902,6 +2948,7 @@ app.post('/room/join', rateLimitJoin, async (req, res) => {
       maxParticipants: MAX_PARTICIPANTS_PER_ROOM,
       participantCount: newCount,
       leaveToken,
+      ...(candidateMode !== undefined ? { candidateMode } : {}),
       // Meeting settings — consumed by participants to apply host-configured behaviour
       meetingDisplayName:  roomData.meetingDisplayName  || '',
       muteOnJoin:          roomData.muteOnJoin          === 'true',
@@ -3403,6 +3450,7 @@ app.post('/room/end', auth.requireAuth, rateLimitRoomAction('end'), async (req, 
     pipeline.del(roomRolesKey(code));
     pipeline.del(roomNamesKey(code));
     pipeline.del(roomLockedKey(code));
+    pipeline.del(roomCandidateModeKey(code));
     await pipeline.exec();
 
     deleteRoomFiles(code).catch(() => {});
@@ -3698,6 +3746,10 @@ app.post('/room/admit', auth.requireAuth, rateLimitRoomAction('admit'), async (r
   const metadata = { role: 'participant', tools: toolsEntitlement(roomData.hostTier) };
   const jwt = await createToken(targetIdentity, displayName, roomData.roomName, false, metadata);
 
+  // Same leave token as /room/join, so candidate endpoints work on every connect path.
+  const admitLeaveToken = crypto.randomBytes(32).toString('hex');
+  await redis.set(roomLeaveTokenKey(code, targetIdentity), admitLeaveToken, 'EX', ROOM_CODE_EXPIRY_SECONDS);
+
   // Store admit status for lobby polling
   await redis.set(`room:${code}:lobby:${targetIdentity}:status`, 'admitted', 'EX', 300);
   await redis.set(`room:${code}:lobby:${targetIdentity}:token`, jwt, 'EX', 300);
@@ -3833,6 +3885,13 @@ app.get('/room/lobby-status/:code/:identity', rateLimitLobbyPoll, async (req, re
     const token = await redis.get(`room:${code}:lobby:${identity}:token`);
     const serverURL = await redis.get(`room:${code}:lobby:${identity}:serverURL`);
     const roomData = await getRoomData(code);
+    // The leave token itself persists past this poll (unlike the one-time
+    // status/token/serverURL/pollToken keys below), so a slow client re-polling
+    // this same admitted status still gets it.
+    const leaveToken = await redis.get(roomLeaveTokenKey(code, identity));
+    const candidateMode = (roomData?.roomType === 'interview')
+      ? await readCandidateModeSafe(code, identity)
+      : undefined;
 
     // Clean up lobby status keys (including the one-time pollToken)
     await redis.del(`room:${code}:lobby:${identity}:status`);
@@ -3846,6 +3905,8 @@ app.get('/room/lobby-status/:code/:identity', rateLimitLobbyPoll, async (req, re
       serverURL: serverURL || LIVEKIT_SERVER_URL,
       roomName: roomData?.roomName,
       roomType: roomData?.roomType || 'call',
+      leaveToken,
+      ...(candidateMode !== undefined ? { candidateMode } : {}),
       // Meeting settings — enforced by the client after admission
       meetingDisplayName:  roomData?.meetingDisplayName  || '',
       muteOnJoin:          roomData?.muteOnJoin          === 'true',

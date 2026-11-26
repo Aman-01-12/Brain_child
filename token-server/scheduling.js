@@ -23,6 +23,7 @@ const redis   = require('./redis');
 const tiers   = require('./tiers');
 const { AccessToken, RoomServiceClient } = require('livekit-server-sdk');
 const { requireIdempotencyKey } = require('./idempotency');
+const { readCandidateMode } = require('./candidateMode');
 
 const router = express.Router();
 
@@ -47,6 +48,20 @@ const _rLobbyNamesKey  = code => `room:${code}:lobby:names`;
 // identity -> userId binding (MUST match index.js roomUserBindingKey exactly so
 // validateModerator cross-checks work across both endpoints).
 const roomUserBindingKey = code => `room:${code}:user-binding`;
+// MUST match index.js roomLeaveTokenKey exactly, so the candidate-mode
+// endpoints and /room/leave work on a scheduled-start connect path too.
+const _rLeaveTokenKey = (code, identity) => `room:${code}:leavetoken:${identity}`;
+
+/// Read a candidate's mode for this response, defaulting to secure on any
+/// Redis error so /:id/start never fails on this read.
+async function _readCandidateModeSafe(code, identity) {
+  try {
+    return await readCandidateMode(redis, code, identity);
+  } catch (err) {
+    console.warn(`[candidate-mode] scheduled-start read failed: code=${code} identity=${identity}: ${err.message}`);
+    return 'secure';
+  }
+}
 
 // Scheduled-join password brute-force limit (per authenticated user, per meeting).
 // Keyed on the verified JWT userId (not a client-rotatable identity), so it is a
@@ -816,6 +831,10 @@ router.post('/:id/start', auth.requireAuth, async (req, res) => {
       await redis.hset(_rKey(roomCode), 'hostIdentity', identity);
     }
 
+    // Same leave token as /room/join, so candidate endpoints work on every connect path.
+    const leaveToken = crypto.randomBytes(32).toString('hex');
+    await redis.set(_rLeaveTokenKey(roomCode, identity), leaveToken, 'EX', _ROOM_CODE_EXPIRY);
+
     // Room settings + entitlement basis — read back from the room hash (the
     // authoritative copy, whether this call created it or an earlier one did)
     // so every starter/joiner applies the same host-configured behaviour and the
@@ -836,6 +855,12 @@ router.post('/:id/start', auth.requireAuth, async (req, res) => {
 
     console.log(`[audit] Scheduled meeting started: meeting=${id} code=${roomCode} isHost=${isHost}`);
 
+    // Candidate mode (secure/normal) for interview rooms only — absent for a
+    // call meeting so the response shape is unchanged for everyone else.
+    const candidateMode = (roomType === 'interview')
+      ? await _readCandidateModeSafe(roomCode, identity)
+      : undefined;
+
     res.json({
       roomCode,
       roomName,
@@ -843,6 +868,8 @@ router.post('/:id/start', auth.requireAuth, async (req, res) => {
       serverURL: _LIVEKIT_SERVER_URL,
       roomType,
       isHost,
+      leaveToken,
+      ...(candidateMode !== undefined ? { candidateMode } : {}),
       roomSettings: {
         meetingDisplayName:  roomData.meetingDisplayName  || meeting.title || '',
         muteOnJoin:          roomData.muteOnJoin          === 'true',
