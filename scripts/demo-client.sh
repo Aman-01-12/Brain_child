@@ -90,7 +90,25 @@ if [ "$REACHED" -ne 1 ]; then
     info "  6. if it says 'Connection refused', the host is reachable but the"
     info "     backend is not running — re-run demo-up.sh on the host"
     echo
-    info "setting the override anyway so it is ready once the host is up"
+    # Deliberately do NOT write the override here. Persisting an unverified URL
+    # leaves the app pointed at a dead host, and the resulting failure surfaces
+    # much later as an opaque NSURLErrorDomain -1001 timeout from inside the
+    # app, with no hint that the stored address is simply wrong. Leave whatever
+    # currently works in place.
+    CURRENT="$(defaults read "$BUNDLE_ID" "$KEY" 2>/dev/null || true)"
+    if [ -n "$CURRENT" ]; then
+        info "override left UNCHANGED at: $CURRENT"
+    else
+        info "no override set — the app will use its packaged default"
+    fi
+    echo
+    info "to set it anyway without a successful check, re-run with --force:"
+    info "    $0 $RAW --force"
+    echo
+    case " $* " in
+        *" --force "*) info "--force given: writing the unverified URL" ;;
+        *) exit 1 ;;
+    esac
 fi
 
 echo
