@@ -51,11 +51,30 @@ echo
 
 # ------------------------------------------------------- prerequisite checks
 bold "1. Prerequisites"
-if pg_isready >/dev/null 2>&1; then ok "PostgreSQL up"
-else bad "PostgreSQL down — run: brew services start postgresql"; exit 1; fi
+# Both are `brew services start`ed and so survive a reboot, but a sleep, an
+# upgrade or a manual stop can leave them down. Start them rather than just
+# complaining — the point of this script is one command before a demo.
+if pg_isready >/dev/null 2>&1; then
+    ok "PostgreSQL up"
+else
+    info "PostgreSQL down — starting…"
+    PG_FORMULA="$(brew services list 2>/dev/null | awk '/^postgresql@[0-9]+[[:space:]]+started/{print $1; exit}')"
+    [ -z "$PG_FORMULA" ] && PG_FORMULA="$(brew services list 2>/dev/null | awk '/^postgresql@[0-9]+/{print $1; exit}')"
+    [ -n "$PG_FORMULA" ] && brew services start "$PG_FORMULA" >/dev/null 2>&1
+    for _ in 1 2 3 4 5 6 7 8 9 10; do pg_isready >/dev/null 2>&1 && break; sleep 1; done
+    if pg_isready >/dev/null 2>&1; then ok "PostgreSQL started ($PG_FORMULA)"
+    else bad "could not start PostgreSQL — try: brew services start ${PG_FORMULA:-postgresql@15}"; exit 1; fi
+fi
 
-if [ "$(redis-cli ping 2>/dev/null)" = "PONG" ]; then ok "Redis up"
-else bad "Redis down — run: brew services start redis"; exit 1; fi
+if [ "$(redis-cli ping 2>/dev/null)" = "PONG" ]; then
+    ok "Redis up"
+else
+    info "Redis down — starting…"
+    brew services start redis >/dev/null 2>&1
+    for _ in 1 2 3 4 5; do [ "$(redis-cli ping 2>/dev/null)" = "PONG" ] && break; sleep 1; done
+    if [ "$(redis-cli ping 2>/dev/null)" = "PONG" ]; then ok "Redis started"
+    else bad "could not start Redis — try: brew services start redis"; exit 1; fi
+fi
 
 command -v livekit-server >/dev/null 2>&1 && ok "livekit-server installed" \
     || { bad "livekit-server not found — brew install livekit"; exit 1; }
@@ -124,12 +143,33 @@ echo
 # -------------------------------------------------------- second-device copy
 bold "6. Run this on the SECOND device"
 echo
+echo "    ./scripts/demo-client.sh $IP"
+echo
+info "or directly:"
 echo "    defaults write Secure.inter InterTokenServerURLOverride \"http://$IP:3000\""
 echo
-info "then relaunch the app. Verify first with:"
-echo "    curl http://$IP:3000/health"
+info "then relaunch the app. Verify first with:  curl http://$IP:3000/health"
+info "if that times out, the network is isolating clients (some Android hotspots do)"
 echo
-info "if curl hangs, the network is isolating clients (some Android hotspots do)"
+
+# -------------------------------------------------- IP-independent alternative
+# The IP changes on every reconnect; a Bonjour name does not. If the second
+# device can resolve it, point it there ONCE and it survives every reconnect,
+# removing this script's only manual step. Resolving one's own .local name is
+# unreliable, so this cannot be verified from here — it must be tried from the
+# other device. ATS already permits .local (NSAllowsLocalNetworking).
+HOSTNAME_LOCAL="$(scutil --get LocalHostName 2>/dev/null).local"
+bold "7. Optional: stop re-typing the IP after every reconnect"
+info "This Mac also answers to its Bonjour name, which does NOT change:"
+echo
+echo "    ./scripts/demo-client.sh $HOSTNAME_LOCAL"
+echo
+info "Test it from the SECOND device first:"
+echo "    curl http://$HOSTNAME_LOCAL:3000/health"
+echo
+info "if that returns ok, use it instead of the IP and you never update the"
+info "second device again — reconnects only need demo-up.sh on this Mac."
+info "if it fails, the network blocks mDNS; keep using the IP."
 echo
 bold "Logs"
 info "livekit      : tail -f $LK_LOG"
